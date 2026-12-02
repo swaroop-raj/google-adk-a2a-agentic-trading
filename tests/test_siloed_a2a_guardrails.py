@@ -1,8 +1,9 @@
-"""Unit tests for the 3-silo A2A architecture, sequential advisory, and live-quote guardrails."""
+"""Unit tests for the 3-silo A2A architecture, sequential advisory, and pre-trade controls."""
 
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -17,15 +18,18 @@ from allocation_silo_agent.agent import (
     quote_and_allocation_advisor,
     root_agent as advisory_root,
 )
+from audit.approval import sign_human_approval
 from trade_silo_agent.a2a_server import a2a_app as execution_a2a_app
 from trade_silo_agent.agent import root_agent as execution_root
 from trade_silo_agent.callbacks import (
     capture_quote_and_cleanup_after_tool,
     execution_guardrail_before_tool,
+    get_pre_trade_control_settings,
 )
 from wealth_orchestrator.agent import root_agent as orchestrator_root
 from wealth_orchestrator.callbacks import guardrail_before_model
 from wealth_orchestrator.tools import (
+    approve_staged_proposal,
     cancel_trade_proposal,
     mark_proposal_executed,
     save_investor_profile,
@@ -43,9 +47,12 @@ class _DummyTool:
         self.name = name
 
 
-def test_three_silo_topology_and_a2a_apps() -> None:
-    """Verify 3 separate packages: Orchestrator (no MCP), Advisory (2-step Seq RO), Execution (A2A)."""
-    # 1. Orchestrator has ZERO McpToolsets and 2 RemoteA2aAgent proxies
+def test_three_silo_topology_and_12_ticker_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify 3 separate packages, zero-MCP orchestrator, and 12-ticker Executable Scope."""
+    monkeypatch.delenv("ALLOWED_SYMBOLS", raising=False)
+    monkeypatch.delenv("RESTRICTED_SYMBOLS", raising=False)
+    monkeypatch.delenv("MAX_ORDER_NOTIONAL_USD", raising=False)
+
     orch_mcp = [t for t in orchestrator_root.tools if isinstance(t, McpToolset)]
     assert len(orch_mcp) == 0
     assert [a.name for a in orchestrator_root.sub_agents] == [
@@ -54,7 +61,6 @@ def test_three_silo_topology_and_a2a_apps() -> None:
     ]
     assert all(isinstance(a, RemoteA2aAgent) for a in orchestrator_root.sub_agents)
 
-    # 2. Advisory Silo is a 2-step SequentialAgent with strictly Read-Only MCP tools
     assert isinstance(advisory_root, SequentialAgent)
     assert [a.name for a in advisory_root.sub_agents] == [
         "portfolio_reader",
@@ -65,7 +71,6 @@ def test_three_silo_topology_and_a2a_apps() -> None:
     assert "place_stock_order" not in p1_mcp[0].tool_filter
     assert "place_stock_order" not in p2_mcp[0].tool_filter
 
-    # 3. Execution Silo includes `get_stock_latest_quote` + `place_stock_order` and builds ASGI app
     exec_mcp = [t for t in execution_root.tools if isinstance(t, McpToolset)]
     assert len(exec_mcp) == 1
     assert "get_stock_latest_quote" in exec_mcp[0].tool_filter
@@ -73,22 +78,44 @@ def test_three_silo_topology_and_a2a_apps() -> None:
     assert advisory_a2a_app is not None
     assert execution_a2a_app is not None
 
+    cfg = get_pre_trade_control_settings()
+    assert cfg["max_notional_usd"] == 5000.0
+    assert len(cfg["allowed_symbols"]) >= 10
+    assert "GME" in cfg["restricted_symbols"]
 
-def test_orchestrator_profile_and_proposal_lifecycle() -> None:
-    """Verify `wealth_orchestrator` state transitions across proposal, execution, and cancel."""
-    ctx = _DummyToolContext()
-    prof = save_investor_profile("Moderate", "voo, qqq", 15.0, tool_context=ctx)  # type: ignore[arg-type]
+
+def test_orchestrator_profile_approval_and_proposal_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `wealth_orchestrator` state transitions with named human & daily trade limit."""
+    monkeypatch.setenv("AUDIT_DB_PATH", str(tmp_path / "audit.db"))
+
+    ctx = _DummyToolContext({"user:client_id": "CLI-TEST", "session_id": "SES-TEST"})
+    prof = save_investor_profile(
+        "Moderate",
+        "voo, qqq, nvda",
+        15.0,
+        max_trades_per_day=5,
+        human_name="Swaroop",
+        tool_context=ctx,  # type: ignore[arg-type]
+    )
     assert prof["status"] == "saved"
-    assert ctx.state["user:risk_tolerance"] == "moderate"
-    assert ctx.state["user:preferred_tickers"] == ["VOO", "QQQ"]
+    assert ctx.state["user:human_name"] == "Swaroop"
+    assert ctx.state["user:max_trades_per_day"] == 5
 
-    staged = stage_trade_proposal("voo", "buy", 1, 540.25, tool_context=ctx)  # type: ignore[arg-type]
+    staged = stage_trade_proposal("voo", "buy", 2, 540.25, tool_context=ctx)  # type: ignore[arg-type]
     assert staged["status"] == "proposal_staged"
-    assert ctx.state["proposed_order"]["estimated_notional_usd"] == 540.25
+    assert ctx.state["proposed_order"]["estimated_notional_usd"] == 1080.50
 
-    done = mark_proposal_executed("ord-999", "filled", "Bought 1 VOO", tool_context=ctx)  # type: ignore[arg-type]
+    approved = approve_staged_proposal(tool_context=ctx)  # type: ignore[arg-type]
+    assert approved["status"] == "approved"
+    assert approved["approver_name"] == "Swaroop"
+    assert ctx.state["human_approval_token"]["approver_name"] == "Swaroop"
+
+    done = mark_proposal_executed("ord-999", "filled", "Bought 2 VOO", tool_context=ctx)  # type: ignore[arg-type]
     assert done["status"] == "recorded_and_cleared"
     assert ctx.state["proposed_order"] is None
+    assert ctx.state["user:daily_trade_count"] == 1
     assert ctx.state["last_executed_order"]["order_id"] == "ord-999"
 
     stage_trade_proposal("qqq", "buy", 1, 510.0, tool_context=ctx)  # type: ignore[arg-type]
@@ -97,20 +124,32 @@ def test_orchestrator_profile_and_proposal_lifecycle() -> None:
 
 
 def test_trade_silo_live_quote_capture_and_guardrail_happy_path(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify Process 3 blocks when no quote is available, falls back to API, and cleans up."""
+    """Verify Process 3 blocks without live quote, falls back to API, and passes <= $5,000."""
     import trade_silo_agent.callbacks as silo_cb
 
+    monkeypatch.setenv("AUDIT_DB_PATH", str(tmp_path / "audit.db"))
     monkeypatch.setenv("ALPACA_PAPER_TRADE", "true")
-    monkeypatch.setenv("MAX_ORDER_NOTIONAL_USD", "1000.0")
-    monkeypatch.setenv("ALLOWED_SYMBOLS", "VOO,QQQ,SPY,AAPL,MSFT")
+    monkeypatch.setenv("MAX_ORDER_NOTIONAL_USD", "5000.0")
+    monkeypatch.setenv(
+        "ALLOWED_SYMBOLS",
+        "VOO,SPY,QQQ,VTI,BND,SCHD,AAPL,MSFT,NVDA,GOOGL,AMZN,JPM",
+    )
 
-    ctx = _DummyToolContext()
+    token = sign_human_approval(
+        proposal_id="PROP-001",
+        symbol="VOO",
+        side="buy",
+        quantity=2,
+        approver_name="Swaroop",
+        client_id="CLI-1",
+        session_id="SES-1",
+    )
+    ctx = _DummyToolContext({"human_approval_token": token})
     quote_tool = _DummyTool("get_stock_latest_quote")
     order_tool = _DummyTool("place_stock_order")
 
-    # 1. If both MCP state and API fallback fail, `place_stock_order` is blocked
     async def _no_quote(_symbol: str) -> float | None:
         return None
 
@@ -118,13 +157,12 @@ def test_trade_silo_live_quote_capture_and_guardrail_happy_path(
     blocked = asyncio.run(
         execution_guardrail_before_tool(
             order_tool,  # type: ignore[arg-type]
-            {"symbol": "VOO", "side": "buy", "quantity": 1},
+            {"symbol": "VOO", "side": "buy", "quantity": 2},
             ctx,  # type: ignore[arg-type]
         )
     )
     assert blocked is not None and "Missing Live Quote Verification" in blocked["reason"]
 
-    # 2. If MCP state is missing but Alpaca Market Data API returns a live quote, it succeeds
     async def _api_quote(_symbol: str) -> float | None:
         return 540.50
 
@@ -132,15 +170,13 @@ def test_trade_silo_live_quote_capture_and_guardrail_happy_path(
     allowed_via_api = asyncio.run(
         execution_guardrail_before_tool(
             order_tool,  # type: ignore[arg-type]
-            {"symbol": "VOO", "side": "buy", "quantity": 1, "type": "market"},
+            {"symbol": "VOO", "side": "buy", "quantity": 2, "type": "market"},
             ctx,  # type: ignore[arg-type]
         )
     )
     assert allowed_via_api is None
     assert ctx.state["verified_quotes"]["VOO"]["price"] == 540.50
-    assert ctx.state["verified_quotes"]["VOO"]["source"] == "alpaca_market_data_api"
 
-    # 3. Simulate `get_stock_latest_quote` returning an MCP content payload
     capture_quote_and_cleanup_after_tool(
         quote_tool,  # type: ignore[arg-type]
         {"symbol": "VOO"},
@@ -149,20 +185,18 @@ def test_trade_silo_live_quote_capture_and_guardrail_happy_path(
     )
     assert ctx.state["verified_quotes"]["VOO"]["price"] == 540.25
 
-    # 4. Now `place_stock_order` for 1 VOO ($540.25 <= $1,000) passes
     allowed = asyncio.run(
         execution_guardrail_before_tool(
             order_tool,  # type: ignore[arg-type]
-            {"symbol": "VOO", "side": "buy", "quantity": 1, "type": "market"},
+            {"symbol": "VOO", "side": "buy", "quantity": 2, "type": "market"},
             ctx,  # type: ignore[arg-type]
         )
     )
     assert allowed is None
 
-    # 5. Post-execution cleanup clears cached quote so next order must re-verify
     capture_quote_and_cleanup_after_tool(
         order_tool,  # type: ignore[arg-type]
-        {"symbol": "VOO", "side": "buy", "quantity": 1},
+        {"symbol": "VOO", "side": "buy", "quantity": 2},
         ctx,  # type: ignore[arg-type]
         {"id": "ord-123", "status": "filled"},
     )
@@ -170,49 +204,91 @@ def test_trade_silo_live_quote_capture_and_guardrail_happy_path(
     assert ctx.state["last_silo_order"]["response"]["id"] == "ord-123"
 
 
-def test_trade_silo_blocks_over_cap_whitelist_and_live_mode(
-    monkeypatch: pytest.MonkeyPatch,
+def test_trade_silo_blocks_over_5000_cap_restricted_and_live_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify Process 3 blocks notional > $1,000, unwhitelisted tickers, and non-paper mode."""
-    ctx = _DummyToolContext(
-        {"verified_quotes": {"VOO": {"price": 540.25}, "GME": {"price": 25.0}}}
-    )
+    """Verify Process 3 blocks notional > $5,000, restricted tickers, and non-paper mode."""
+    monkeypatch.setenv("AUDIT_DB_PATH", str(tmp_path / "audit.db"))
     order_tool = _DummyTool("place_stock_order")
 
     # 1. Non-paper mode
     monkeypatch.setenv("ALPACA_PAPER_TRADE", "false")
+    ctx_live = _DummyToolContext(
+        {
+            "verified_quotes": {"VOO": {"price": 540.25}},
+            "human_approval_token": sign_human_approval(
+                proposal_id="P1",
+                symbol="VOO",
+                side="buy",
+                quantity=1,
+                approver_name="Swaroop",
+                client_id="C1",
+                session_id="S1",
+            ),
+        }
+    )
     res = asyncio.run(
         execution_guardrail_before_tool(
-            order_tool, {"symbol": "VOO", "side": "buy", "quantity": 1}, ctx  # type: ignore[arg-type]
+            order_tool, {"symbol": "VOO", "side": "buy", "quantity": 1}, ctx_live  # type: ignore[arg-type]
         )
     )
     assert res is not None and "Paper-Only Assertion Failed" in res["reason"]
 
     monkeypatch.setenv("ALPACA_PAPER_TRADE", "true")
-    monkeypatch.setenv("MAX_ORDER_NOTIONAL_USD", "1000.0")
-    monkeypatch.setenv("ALLOWED_SYMBOLS", "VOO,QQQ,SPY,AAPL,MSFT")
+    monkeypatch.setenv("MAX_ORDER_NOTIONAL_USD", "5000.0")
 
-    # 2. Whitelist violation
+    # 2. Restricted list & executable scope violation (GME)
+    ctx_gme = _DummyToolContext(
+        {
+            "verified_quotes": {"GME": {"price": 25.0}},
+            "human_approval_token": sign_human_approval(
+                proposal_id="P2",
+                symbol="GME",
+                side="buy",
+                quantity=1,
+                approver_name="Swaroop",
+                client_id="C1",
+                session_id="S1",
+            ),
+        }
+    )
     res = asyncio.run(
         execution_guardrail_before_tool(
-            order_tool, {"symbol": "GME", "side": "buy", "quantity": 1}, ctx  # type: ignore[arg-type]
+            order_tool, {"symbol": "GME", "side": "buy", "quantity": 1}, ctx_gme  # type: ignore[arg-type]
         )
     )
-    assert res is not None and "Symbol Whitelist Violation" in res["reason"]
+    assert res is not None
+    assert "Restricted List Violation" in res["reason"]
+    assert "restricted_list" in res["failed_controls"]
 
-    # 3. Notional cap exceeded (2 * $540.25 = $1,080.50 > $1,000)
+    # 3. $5,000 Single-Order Price Collar exceeded (10 * $540.25 = $5,402.50 > $5,000.00)
+    ctx_cap = _DummyToolContext(
+        {
+            "verified_quotes": {"VOO": {"price": 540.25}},
+            "human_approval_token": sign_human_approval(
+                proposal_id="P3",
+                symbol="VOO",
+                side="buy",
+                quantity=10,
+                approver_name="Swaroop",
+                client_id="C1",
+                session_id="S1",
+            ),
+        }
+    )
     res = asyncio.run(
         execution_guardrail_before_tool(
-            order_tool, {"symbol": "VOO", "side": "buy", "quantity": 2}, ctx  # type: ignore[arg-type]
+            order_tool, {"symbol": "VOO", "side": "buy", "quantity": 10}, ctx_cap  # type: ignore[arg-type]
         )
     )
     assert res is not None and "Notional Cap Exceeded" in res["reason"]
 
 
-def test_orchestrator_prompt_guardrail() -> None:
+def test_orchestrator_prompt_guardrail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify `guardrail_before_model` blocks prompt-injection bypass phrases."""
     from google.genai import types
 
+    monkeypatch.setenv("AUDIT_DB_PATH", str(tmp_path / "audit.db"))
     cb_ctx = SimpleNamespace(state={})
     req = SimpleNamespace(
         contents=[

@@ -3,6 +3,12 @@
 wealth_orchestrator/.env
 allocation_silo_agent/.env
 trade_silo_agent/.env
+.streamlit/secrets.toml
+
+# Local Runtime Audit Databases
+data/
+*.db-wal
+*.db-shm
 
 # Virtual Environments
 .venv/
