@@ -63,10 +63,39 @@ def get_guardrail_settings() -> tuple[float, set[str]]:
     return cfg["max_notional_usd"], cfg["allowed_symbols"]
 
 
-def get_pre_trade_control_settings() -> dict[str, Any]:
+def get_profile_price_collar(risk_tolerance: str = "moderate") -> dict[str, Any]:
+    """Resolve dynamic single-order cap and limit-price collar % for the user's Risk Profile."""
+    platform_ceiling = float(os.getenv("MAX_ORDER_NOTIONAL_USD", "5000.0"))
+    default_limit_pct = float(os.getenv("LIMIT_PRICE_COLLAR_PCT", "5.0"))
+    cons_limit_pct = float(os.getenv("CONSERVATIVE_LIMIT_COLLAR_PCT", "3.0"))
+
+    tier_caps = {
+        "conservative": min(
+            platform_ceiling, float(os.getenv("CONSERVATIVE_MAX_ORDER_USD", "1000.0"))
+        ),
+        "moderate": min(
+            platform_ceiling, float(os.getenv("MODERATE_MAX_ORDER_USD", "2500.0"))
+        ),
+        "aggressive": min(
+            platform_ceiling, float(os.getenv("AGGRESSIVE_MAX_ORDER_USD", "5000.0"))
+        ),
+    }
+    norm_risk = (risk_tolerance or "moderate").strip().lower()
+    if norm_risk not in tier_caps:
+        norm_risk = "moderate"
+
+    return {
+        "risk_tolerance": norm_risk,
+        "profile_cap_usd": tier_caps[norm_risk],
+        "platform_max_usd": platform_ceiling,
+        "limit_collar_pct": cons_limit_pct if norm_risk == "conservative" else default_limit_pct,
+        "all_tier_caps": tier_caps,
+    }
+
+
+def get_pre_trade_control_settings(risk_tolerance: str = "moderate") -> dict[str, Any]:
     """Return active configuration for all Deterministic Pre-Trade Controls."""
-    max_notional = float(os.getenv("MAX_ORDER_NOTIONAL_USD", "5000.0"))
-    limit_collar_pct = float(os.getenv("LIMIT_PRICE_COLLAR_PCT", "5.0"))
+    collar_info = get_profile_price_collar(risk_tolerance)
     default_max_trades = int(os.getenv("DEFAULT_MAX_TRADES_PER_DAY", "5"))
 
     raw_allowed = os.getenv("ALLOWED_SYMBOLS", DEFAULT_ALLOWED_SYMBOLS).strip()
@@ -82,8 +111,11 @@ def get_pre_trade_control_settings() -> dict[str, Any]:
     }
 
     return {
-        "max_notional_usd": max_notional,
-        "limit_collar_pct": limit_collar_pct,
+        "max_notional_usd": collar_info["platform_max_usd"],
+        "profile_cap_usd": collar_info["profile_cap_usd"],
+        "risk_tolerance": collar_info["risk_tolerance"],
+        "all_tier_caps": collar_info["all_tier_caps"],
+        "limit_collar_pct": collar_info["limit_collar_pct"],
         "allowed_symbols": allowed_symbols,
         "restricted_symbols": restricted_symbols,
         "default_max_trades_per_day": default_max_trades,
@@ -241,6 +273,10 @@ def _resolve_execution_identity_and_approval(
     client_id = str(tool_context.state.get("user:client_id") or active_ctx["client_id"])
     session_id = str(tool_context.state.get("session_id") or active_ctx["session_id"])
     human_name = str(tool_context.state.get("user:human_name") or active_ctx["human_name"])
+    risk_tolerance = str(
+        tool_context.state.get("user:risk_tolerance")
+        or active_ctx.get("risk_tolerance", "moderate")
+    ).strip().lower()
     max_trades = int(
         tool_context.state.get("user:max_trades_per_day") or active_ctx["max_trades_per_day"]
     )
@@ -260,6 +296,8 @@ def _resolve_execution_identity_and_approval(
             reasoning_dict = matched.get("reasoning") or {}
             if matched.get("max_trades_per_day") is not None:
                 max_trades = int(matched["max_trades_per_day"])
+            if matched.get("risk_tolerance"):
+                risk_tolerance = str(matched["risk_tolerance"]).strip().lower()
             client_id = str(token.get("client_id") or client_id)
             session_id = str(token.get("session_id") or session_id)
             human_name = str(token.get("approver_name") or human_name)
@@ -270,6 +308,7 @@ def _resolve_execution_identity_and_approval(
         "client_id": client_id,
         "session_id": session_id,
         "human_name": human_name,
+        "risk_tolerance": risk_tolerance,
         "max_trades_per_day": max_trades,
     }
     return identity_ctx, token, reasoning_dict
@@ -290,12 +329,6 @@ async def execution_guardrail_before_tool(
         )
         return None
 
-    cfg = get_pre_trade_control_settings()
-    max_notional: float = cfg["max_notional_usd"]
-    limit_collar_pct: float = cfg["limit_collar_pct"]
-    allowed_symbols: set[str] = cfg["allowed_symbols"]
-    restricted_symbols: set[str] = cfg["restricted_symbols"]
-
     arg_symbol = str(args.get("symbol", "")).strip().upper()
     arg_side = str(args.get("side", "buy")).strip().lower()
     raw_qty = args.get("quantity") if args.get("quantity") is not None else args.get("qty")
@@ -309,6 +342,14 @@ async def execution_guardrail_before_tool(
         side=arg_side,
         quantity=qty_float,
     )
+
+    active_risk = identity_ctx.get("risk_tolerance", "moderate")
+    cfg = get_pre_trade_control_settings(active_risk)
+    profile_cap_usd: float = cfg["profile_cap_usd"]
+    platform_max_usd: float = cfg["max_notional_usd"]
+    limit_collar_pct: float = cfg["limit_collar_pct"]
+    allowed_symbols: set[str] = cfg["allowed_symbols"]
+    restricted_symbols: set[str] = cfg["restricted_symbols"]
 
     controls: list[ControlCheckResult] = []
 
@@ -432,11 +473,12 @@ async def execution_guardrail_before_tool(
             if limit_val is not None
             else 0.0
         )
-        if computed_notional > max_notional:
+        if computed_notional > profile_cap_usd:
             collar_msg = (
                 f"Notional Cap Exceeded: Live-verified order value ${computed_notional:,.2f} "
-                f"(using live quote ${live_price:,.2f} for {arg_symbol}) exceeds single-order "
-                f"cap of ${max_notional:,.2f}."
+                f"(using live quote ${live_price:,.2f} for {arg_symbol}) exceeds the "
+                f"{active_risk.title()} risk-profile cap of ${profile_cap_usd:,.2f} "
+                f"(platform max ${platform_max_usd:,.2f})."
             )
         elif limit_val is not None and limit_deviation_pct > limit_collar_pct:
             collar_msg = (
@@ -447,17 +489,20 @@ async def execution_guardrail_before_tool(
         else:
             collar_passed = True
             collar_msg = (
-                f"Order value ${computed_notional:,.2f} is within the ${max_notional:,.2f} "
-                f"single-order cap (live quote ${live_price:,.2f})."
+                f"Order value ${computed_notional:,.2f} is within the {active_risk.title()} "
+                f"profile cap of ${profile_cap_usd:,.2f} (live quote ${live_price:,.2f})."
             )
 
     controls.append(
         ControlCheckResult(
             control_id="price_collars",
-            control_label="Price Collars ($5,000 Cap)",
+            control_label=f"Price Collars ({active_risk.title()}: ${profile_cap_usd:,.0f} Cap)",
             passed=collar_passed,
             status="PASS" if collar_passed else "FAIL",
-            threshold=f"<= ${max_notional:,.2f} & +/-{limit_collar_pct:.1f}% limit collar",
+            threshold=(
+                f"<= ${profile_cap_usd:,.2f} ({active_risk.title()}) | "
+                f"${platform_max_usd:,.0f} Max | +/-{limit_collar_pct:.1f}% limit"
+            ),
             observed=collar_observed,
             message=collar_msg,
         )

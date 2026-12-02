@@ -255,6 +255,9 @@ def approve_staged_proposal(
             os.getenv("DEFAULT_MAX_TRADES_PER_DAY", "5"),
         )
     )
+    risk_tolerance = str(
+        tool_context.state.get("user:risk_tolerance", "moderate")
+    ).strip().lower()
 
     token = sign_human_approval(
         proposal_id=str(proposed["proposal_id"]),
@@ -293,6 +296,7 @@ def approve_staged_proposal(
                     parameters={
                         "proposal_id": proposed["proposal_id"],
                         "approver_name": human_name,
+                        "risk_tolerance": risk_tolerance,
                         "max_trades_per_day": max_trades,
                     },
                     response=token,
