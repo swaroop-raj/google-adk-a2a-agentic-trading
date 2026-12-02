@@ -1,0 +1,26 @@
+# Environment & Secrets
+.env
+wealth_orchestrator/.env
+allocation_silo_agent/.env
+trade_silo_agent/.env
+
+# Virtual Environments
+.venv/
+venv/
+ENV/
+
+# Google ADK Local Session & Trace Databases
+.adk/
+**/.adk/
+wealth_orchestrator/.adk/
+allocation_silo_agent/.adk/
+trade_silo_agent/.adk/
+*.db
+*.sqlite*
+
+# Python Bytecode & Caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/

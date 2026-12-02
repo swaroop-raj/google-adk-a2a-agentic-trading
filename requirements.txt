@@ -1,0 +1,8 @@
+google-adk>=2.15.1
+a2a-sdk>=1.4.0
+mcp>=2.3.0
+uv>=0.6.0
+litellm>=1.109.5
+pydantic>=2.10.0
+python-dotenv>=1.0.1
+pytest>=8.0.0
