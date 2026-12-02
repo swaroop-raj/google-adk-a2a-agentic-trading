@@ -25,6 +25,7 @@ from audit.store import ImmutableAuditStore
 from trade_silo_agent.callbacks import (
     capture_quote_and_cleanup_after_tool,
     execution_guardrail_before_tool,
+    get_profile_price_collar,
 )
 
 
@@ -238,12 +239,62 @@ def test_direct_alpaca_dashboard_graph_dot_and_streamlit_syntax(
         active_edges={("wealth_orchestrator", "allocation_silo_agent")},
         expand_silos=False,
     )
-    assert "wealth_orchestrator" in dot_top
+    assert "Wealth Orchestrator Agent" in dot_top
+    assert "Allocation Advisory Agent" in dot_top
+    assert "Trade Execution Agent" in dot_top
     assert "#34d399" in dot_top
 
     dot_expanded = build_styled_agent_graph_dot(expand_silos=True)
-    assert "portfolio_reader" in dot_expanded
+    assert "Portfolio Reader Agent" in dot_expanded
     assert "pre_trade_controls" in dot_expanded
+
+    # Verify dynamic Risk-Profile Price Collars ($1,000 / $2,500 / $5,000)
+    monkeypatch.delenv("CONSERVATIVE_MAX_ORDER_USD", raising=False)
+    monkeypatch.delenv("MODERATE_MAX_ORDER_USD", raising=False)
+    monkeypatch.delenv("AGGRESSIVE_MAX_ORDER_USD", raising=False)
+    monkeypatch.setenv("MAX_ORDER_NOTIONAL_USD", "5000.0")
+    assert get_profile_price_collar("conservative")["profile_cap_usd"] == 1000.0
+    assert get_profile_price_collar("moderate")["profile_cap_usd"] == 2500.0
+    assert get_profile_price_collar("aggressive")["profile_cap_usd"] == 5000.0
+
+    # Verify conservative profile blocks $1,200 order while moderate allows it
+    order_tool = _DummyTool("place_stock_order")
+    tok_cons = sign_human_approval(
+        proposal_id="PROP-CONS",
+        symbol="AAPL",
+        side="buy",
+        quantity=6,
+        approver_name="Swaroop",
+        client_id="CLI-C",
+        session_id="SES-C",
+    )
+    ctx_cons = _DummyToolContext(
+        {
+            "user:risk_tolerance": "conservative",
+            "verified_quotes": {"AAPL": {"price": 200.0}},
+            "human_approval_token": tok_cons,
+        }
+    )
+    blocked_cons = asyncio.run(
+        execution_guardrail_before_tool(
+            order_tool, {"symbol": "AAPL", "side": "buy", "quantity": 6}, ctx_cons  # type: ignore[arg-type]
+        )
+    )
+    assert blocked_cons is not None and "Conservative risk-profile cap of $1,000.00" in blocked_cons["reason"]
+
+    ctx_mod = _DummyToolContext(
+        {
+            "user:risk_tolerance": "moderate",
+            "verified_quotes": {"AAPL": {"price": 200.0}},
+            "human_approval_token": tok_cons,
+        }
+    )
+    allowed_mod = asyncio.run(
+        execution_guardrail_before_tool(
+            order_tool, {"symbol": "AAPL", "side": "buy", "quantity": 6}, ctx_mod  # type: ignore[arg-type]
+        )
+    )
+    assert allowed_mod is None
 
     app_path = Path(__file__).resolve().parent.parent / "streamlit_app.py"
     py_compile.compile(str(app_path), doraise=True)

@@ -318,7 +318,7 @@ class ImmutableAuditStore:
                 """
                 SELECT payload_json
                 FROM immutable_audit_log
-                WHERE event_type = 'INVESTOR_PROFILE_UPDATED'
+                WHERE event_type IN ('INVESTOR_PROFILE_UPDATED', 'SESSION_CONSENT')
                 ORDER BY seq_id DESC
                 LIMIT 1
                 """
@@ -328,6 +328,7 @@ class ImmutableAuditStore:
             "client_id": str(row["client_id"]) if row else "local-client",
             "session_id": str(row["session_id"]) if row else "default-session",
             "human_name": str(row["human_name"]) if row else "Investor",
+            "risk_tolerance": "moderate",
             "max_trades_per_day": int(os.getenv("DEFAULT_MAX_TRADES_PER_DAY", "5")),
         }
         if prof_row:
@@ -336,6 +337,8 @@ class ImmutableAuditStore:
                 params = prof_payload.get("tool_call", {}).get("parameters", {})
                 if params.get("max_trades_per_day") is not None:
                     ctx["max_trades_per_day"] = int(params["max_trades_per_day"])
+                if params.get("risk_tolerance"):
+                    ctx["risk_tolerance"] = str(params["risk_tolerance"]).strip().lower()
             except Exception:
                 pass
         return ctx
@@ -394,6 +397,9 @@ class ImmutableAuditStore:
                     "max_trades_per_day": payload.get("tool_call", {})
                     .get("parameters", {})
                     .get("max_trades_per_day"),
+                    "risk_tolerance": payload.get("tool_call", {})
+                    .get("parameters", {})
+                    .get("risk_tolerance"),
                 }
         return None
 

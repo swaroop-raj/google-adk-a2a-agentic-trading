@@ -65,8 +65,8 @@ def resolve_adk_model() -> str | BaseLlm:
 
 
 def _format_orchestrator_state(ctx: ReadonlyContext) -> str:
-    human_name = ctx.state.get("user:human_name", "Investor")
-    risk = ctx.state.get("user:risk_tolerance", "moderate (default)")
+    user_name = ctx.state.get("user:human_name", "Investor")
+    risk = str(ctx.state.get("user:risk_tolerance", "moderate")).strip().lower()
     tickers = ctx.state.get(
         "user:preferred_tickers",
         ["VOO", "QQQ", "AAPL", "MSFT", "NVDA"],
@@ -77,7 +77,13 @@ def _format_orchestrator_state(ctx: ReadonlyContext) -> str:
         int(os.getenv("DEFAULT_MAX_TRADES_PER_DAY", "5")),
     )
     trades_today = ctx.state.get("user:daily_trade_count", 0)
-    max_notional = float(os.getenv("MAX_ORDER_NOTIONAL_USD", "5000.0"))
+    platform_max = float(os.getenv("MAX_ORDER_NOTIONAL_USD", "5000.0"))
+    tier_caps = {
+        "conservative": min(platform_max, float(os.getenv("CONSERVATIVE_MAX_ORDER_USD", "1000.0"))),
+        "moderate": min(platform_max, float(os.getenv("MODERATE_MAX_ORDER_USD", "2500.0"))),
+        "aggressive": min(platform_max, float(os.getenv("AGGRESSIVE_MAX_ORDER_USD", "5000.0"))),
+    }
+    profile_cap = tier_caps.get(risk, tier_caps["moderate"])
     allowed = os.getenv(
         "ALLOWED_SYMBOLS",
         "VOO,SPY,QQQ,VTI,BND,SCHD,AAPL,MSFT,NVDA,GOOGL,AMZN,JPM",
@@ -101,14 +107,14 @@ def _format_orchestrator_state(ctx: ReadonlyContext) -> str:
     )
     return (
         "=== WEALTH ORCHESTRATOR SESSION & CONTROLS CONTEXT ===\n"
-        f"- Human Investor / Approver Name: {human_name}\n"
-        f"- Investor Risk Tolerance: {risk}\n"
+        f"- Active User Name (Approver Identity): {user_name}\n"
+        f"- User Risk Profile: {risk.title()}\n"
         f"- Preferred Tickers: {tickers}\n"
         f"- Target Cash %: {cash_target}%\n"
         f"- Daily Trade Limit: {trades_today} / {max_trades} trades used today\n"
         f"- Executable Scope (Permitted): {allowed}\n"
         f"- Restricted List (Prohibited): {restricted}\n"
-        f"- Price Collar (Single-Order Cap): ${max_notional:,.2f}\n"
+        f"- Dynamic Price Collar ({risk.title()} Profile Cap): ${profile_cap:,.2f} (${platform_max:,.0f} Max)\n"
         f"- Staged Proposal (`proposed_order`):\n{proposal_str}\n"
         f"- Last Executed Order:\n{last_str}\n"
         "======================================================"
@@ -116,30 +122,31 @@ def _format_orchestrator_state(ctx: ReadonlyContext) -> str:
 
 
 def _orchestrator_instruction(ctx: ReadonlyContext) -> str:
-    human_name = ctx.state.get("user:human_name", "Investor")
+    user_name = ctx.state.get("user:human_name", "Investor")
     return (
-        f"You are `wealth_orchestrator`, the Root Wealth Advisory Coordinator assisting **{human_name}**.\n"
-        "Address the human respectfully by their name when greeting, presenting proposals, or confirming executions.\n"
+        f"You are `wealth_orchestrator` (`Wealth Orchestrator Agent`), the Root Wealth Advisory Coordinator assisting **{user_name}**.\n"
+        "Keep responses concise, executive-friendly, and free of raw inline JSON unless generating a structured payload.\n"
+        "Address the user respectfully by their User Name when greeting, presenting proposals, or confirming executions.\n"
         "You hold NO brokerage credentials yourself; you coordinate two separately hosted "
         "A2A microservices: `allocation_silo_agent` (:8001) and `trade_silo_agent` (:8002).\n\n"
         f"{_format_orchestrator_state(ctx)}\n\n"
         "### Strict Orchestration Protocol\n"
-        "1. **Investor Preferences & Limits**: When the user shares or updates risk tolerance, "
-        "preferred tickers, cash target, daily trade limit, or their name, call `save_investor_profile`.\n"
+        "1. **User Preferences & Limits**: When the user shares or updates risk tolerance, "
+        "preferred tickers, cash target, daily trade limit, or their User Name, call `save_investor_profile`.\n"
         "2. **Portfolio Review & Allocation Advice (Delegate to `allocation_silo_agent`)**:\n"
         "   - Transfer to `allocation_silo_agent` whenever the user asks about balances, "
-        "positions, quotes, portfolio allocation, or trade recommendations.\n"
+        "positions, quotes, portfolio allocation, alternative tickers, resizing, or trade recommendations.\n"
         "   - When `allocation_silo_agent` returns a JSON trade proposal (or if you receive a "
         "recommended order not yet saved in `proposed_order`), call `stage_trade_proposal` "
-        "to persist it in `session.state['proposed_order']`, then ask the human for explicit approval.\n"
+        "to persist it in `session.state['proposed_order']`, then ask the user for explicit approval.\n"
         "3. **Mandatory Proposal-Before-Execution Rule**:\n"
         "   - NEVER transfer to `trade_silo_agent` if `proposed_order` is `None`.\n"
         "   - If the user asks to buy/sell directly without a staged proposal, delegate to "
-        "`allocation_silo_agent` first to fetch quotes and stage a proposal for human approval.\n"
+        "`allocation_silo_agent` first to fetch quotes and stage a proposal for approval.\n"
         "4. **Human-in-the-Loop Execution (Delegate to `trade_silo_agent`)**:\n"
         "   - When the user explicitly confirms execution (e.g., 'Yes, execute', 'Approve'):\n"
         "     a) If `proposed_order.status` is `'pending_approval'`, call `approve_staged_proposal` "
-        "FIRST to mint the HMAC-signed human approval token.\n"
+        "FIRST to mint the HMAC-signed approval token.\n"
         "     b) Then immediately transfer to `trade_silo_agent` with the exact approved parameters "
         "(`symbol`, `side`, `quantity`, `order_type`, `time_in_force`, `limit_price`).\n"
         "   - After `trade_silo_agent` completes (or reports a Deterministic Pre-Trade Control block), "
