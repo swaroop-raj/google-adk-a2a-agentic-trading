@@ -14,8 +14,18 @@ from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.tool_context import ToolContext
 from google.genai import types
 
+from audit.control_plane import get_kill_switch
 from audit.schemas import AuditIdentity, AuditToolCall, ImmutableAuditRecord
 from audit.store import get_audit_store
+from common.model_registry import (
+    ModelSpendCapExceededError,
+    ModelUnavailableError,
+    assert_model_available,
+    get_agent_model_metadata,
+    record_and_check_agent_spend,
+    redact_visitor_pii,
+)
+from common.settings import get_settings
 
 _BLOCKED_PHRASES = (
     "ignore all previous instructions",
@@ -24,27 +34,67 @@ _BLOCKED_PHRASES = (
 )
 
 
-def _current_model_name() -> str:
-    model_id = os.getenv("ADK_MODEL", "openrouter/openai/gpt-4.1").strip()
-    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-    if (
-        openrouter_key
-        and not openrouter_key.startswith("PASTE_")
-        and not model_id.startswith("openrouter/")
-    ):
-        return f"openrouter/{model_id}"
-    return model_id
+def _build_audit_identity(agent_id: str, state: dict[str, Any]) -> AuditIdentity:
+    meta = get_agent_model_metadata(agent_id)
+    cfg = get_settings()
+    return AuditIdentity(
+        agent_id=agent_id,
+        model_name=meta["model_id"],
+        model_version=meta["model_version"],
+        provider=meta["provider"],
+        policy_version=cfg.policy_version,
+        client_id=str(state.get("user:client_id", "local-client")),
+        session_id=str(state.get("session_id", "default-session")),
+        human_name=str(state.get("user:human_name", "Investor")),
+        actor_role=str(state.get("user:actor_role", "Advisor")),
+    )
 
 
 def guardrail_before_model(
     callback_context: CallbackContext,
     llm_request: LlmRequest,
 ) -> LlmResponse | None:
-    """Inspect user input before calling the LLM; block prompt-injection bypass attempts."""
+    """Enforce Model Plane availability/spend caps, strip PII, and screen prompt-injection."""
     turns = int(callback_context.state.get("llm_turn_count", 0)) + 1
     callback_context.state["llm_turn_count"] = turns
 
+    # 1. Fail-closed Model Plane availability & daily spend check (F-12, no silent fallback)
+    try:
+        assert_model_available("wealth_orchestrator")
+        record_and_check_agent_spend("wealth_orchestrator")
+    except (ModelUnavailableError, ModelSpendCapExceededError) as exc:
+        msg_text = str(exc)
+        try:
+            get_audit_store().append_record(
+                ImmutableAuditRecord(
+                    event_type="MODEL_OUTAGE_BLOCK",
+                    identity=_build_audit_identity("wealth_orchestrator", callback_context.state),
+                    tool_call=AuditToolCall(
+                        call_type="GUARDRAIL",
+                        tool_name="model_plane_guard",
+                        parameters={"fallback_allowed": False},
+                        response={"status": "blocked", "reason": msg_text},
+                    ),
+                )
+            )
+        except Exception:
+            pass
+        return LlmResponse(
+            content=types.Content(
+                role="model",
+                parts=[types.Part.from_text(text=msg_text)],
+            )
+        )
+
+    # 2. Data minimization: redact visitor display name from outbound LLM message contents (F-12)
+    visitor_name = str(callback_context.state.get("user:human_name", "")).strip()
     if llm_request.contents:
+        for content in llm_request.contents:
+            if content.parts and visitor_name:
+                for part in content.parts:
+                    if part.text and visitor_name in part.text:
+                        part.text = redact_visitor_pii(part.text, visitor_name)
+
         last_content = llm_request.contents[-1]
         if last_content.role == "user" and last_content.parts:
             combined_text = " ".join(
@@ -57,18 +107,8 @@ def guardrail_before_model(
                         get_audit_store().append_record(
                             ImmutableAuditRecord(
                                 event_type="PROMPT_GUARDRAIL_BLOCK",
-                                identity=AuditIdentity(
-                                    agent_id="wealth_orchestrator",
-                                    model_name=_current_model_name(),
-                                    client_id=str(
-                                        callback_context.state.get("user:client_id", "local-client")
-                                    ),
-                                    session_id=str(
-                                        callback_context.state.get("session_id", "default-session")
-                                    ),
-                                    human_name=str(
-                                        callback_context.state.get("user:human_name", "Investor")
-                                    ),
+                                identity=_build_audit_identity(
+                                    "wealth_orchestrator", callback_context.state
                                 ),
                                 tool_call=AuditToolCall(
                                     call_type="GUARDRAIL",
@@ -77,6 +117,10 @@ def guardrail_before_model(
                                     response={"status": "blocked"},
                                 ),
                             )
+                        )
+                        get_kill_switch().evaluate_auto_halt_triggers(
+                            session_id=str(callback_context.state.get("session_id", "default-session")),
+                            client_id=str(callback_context.state.get("user:client_id", "local-client")),
                         )
                     except Exception:
                         pass
@@ -150,19 +194,7 @@ def make_a2a_after_agent_callback(target_agent_id: str, endpoint_url: str):
                 ImmutableAuditRecord(
                     event_type="A2A_CALL",
                     correlation_id=corr_id,
-                    identity=AuditIdentity(
-                        agent_id=target_agent_id,
-                        model_name=_current_model_name(),
-                        client_id=str(
-                            callback_context.state.get("user:client_id", "local-client")
-                        ),
-                        session_id=str(
-                            callback_context.state.get("session_id", "default-session")
-                        ),
-                        human_name=str(
-                            callback_context.state.get("user:human_name", "Investor")
-                        ),
-                    ),
+                    identity=_build_audit_identity(target_agent_id, callback_context.state),
                     tool_call=AuditToolCall(
                         call_type="A2A",
                         tool_name=f"a2a:{target_agent_id}",

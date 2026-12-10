@@ -19,6 +19,9 @@ from google.adk.agents.remote_a2a_agent import RemoteA2aAgent
 from google.adk.models.base_llm import BaseLlm
 from google.adk.tools.preload_memory_tool import preload_memory_tool
 
+from common.model_registry import resolve_agent_llm
+from common.settings import get_settings
+
 from .callbacks import (
     guardrail_before_model,
     make_a2a_after_agent_callback,
@@ -26,7 +29,6 @@ from .callbacks import (
     orchestrator_audit_before_tool,
 )
 from .tools import (
-    approve_staged_proposal,
     cancel_trade_proposal,
     mark_proposal_executed,
     save_investor_profile,
@@ -49,23 +51,12 @@ EXECUTION_A2A_CARD_URL = os.getenv(
 
 
 def resolve_adk_model() -> str | BaseLlm:
-    model_id = os.getenv("ADK_MODEL", "openrouter/openai/gpt-4.1").strip()
-    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-    if (
-        openrouter_key
-        and not openrouter_key.startswith("PASTE_")
-        and not model_id.startswith("openrouter/")
-    ):
-        model_id = f"openrouter/{model_id}"
-    if "/" in model_id:
-        from google.adk.models.lite_llm import LiteLlm
-
-        return LiteLlm(model=model_id)
-    return model_id
+    return resolve_agent_llm("wealth_orchestrator")
 
 
 def _format_orchestrator_state(ctx: ReadonlyContext) -> str:
-    user_name = ctx.state.get("user:human_name", "Investor")
+    """Build outbound LLM context without leaking visitor PII (`F-12` data minimization)."""
+    cfg = get_settings()
     risk = str(ctx.state.get("user:risk_tolerance", "moderate")).strip().lower()
     tickers = ctx.state.get(
         "user:preferred_tickers",
@@ -74,83 +65,84 @@ def _format_orchestrator_state(ctx: ReadonlyContext) -> str:
     cash_target = ctx.state.get("user:cash_target_pct", 20.0)
     max_trades = ctx.state.get(
         "user:max_trades_per_day",
-        int(os.getenv("DEFAULT_MAX_TRADES_PER_DAY", "5")),
+        cfg.default_max_trades_per_day,
     )
     trades_today = ctx.state.get("user:daily_trade_count", 0)
-    platform_max = float(os.getenv("MAX_ORDER_NOTIONAL_USD", "5000.0"))
-    tier_caps = {
-        "conservative": min(platform_max, float(os.getenv("CONSERVATIVE_MAX_ORDER_USD", "1000.0"))),
-        "moderate": min(platform_max, float(os.getenv("MODERATE_MAX_ORDER_USD", "2500.0"))),
-        "aggressive": min(platform_max, float(os.getenv("AGGRESSIVE_MAX_ORDER_USD", "5000.0"))),
-    }
-    profile_cap = tier_caps.get(risk, tier_caps["moderate"])
-    allowed = os.getenv(
-        "ALLOWED_SYMBOLS",
-        "VOO,SPY,QQQ,VTI,BND,SCHD,AAPL,MSFT,NVDA,GOOGL,AMZN,JPM",
-    )
-    restricted = os.getenv(
-        "RESTRICTED_SYMBOLS",
-        "GME,AMC,TQQQ,SQQQ,COIN,UVXY",
-    )
-    proposed: Any = ctx.state.get("proposed_order")
-    last_order: Any = ctx.state.get("last_executed_order")
+    collar = cfg.profile_collar(risk)
+    profile_cap = collar["profile_cap_usd"]
+    platform_max = collar["platform_max_usd"]
+    allowed = cfg.allowed_symbols_csv
+    restricted = cfg.restricted_symbols_csv
+    proposed_raw: Any = ctx.state.get("proposed_order")
+    if isinstance(proposed_raw, dict):
+        proposed_sanitized = {
+            k: v for k, v in proposed_raw.items() if k not in ("approved_by", "human_name")
+        }
+        proposal_str = json.dumps(proposed_sanitized, indent=2)
+    else:
+        proposal_str = "None (no action plan currently staged)"
 
-    proposal_str = (
-        json.dumps(proposed, indent=2)
-        if isinstance(proposed, dict)
-        else "None (no trade currently staged)"
-    )
-    last_str = (
-        json.dumps(last_order, indent=2)
-        if isinstance(last_order, dict)
-        else "None"
-    )
+    last_order: Any = ctx.state.get("last_executed_order")
+    if isinstance(last_order, dict):
+        last_sanitized = {k: v for k, v in last_order.items() if k != "proposal"}
+        last_str = json.dumps(last_sanitized, indent=2)
+    else:
+        last_str = "None"
+
     return (
-        "=== WEALTH ORCHESTRATOR SESSION & CONTROLS CONTEXT ===\n"
-        f"- Active User Name (Approver Identity): {user_name}\n"
-        f"- User Risk Profile: {risk.title()}\n"
+        "=== KEYSTONE ORCHESTRATOR SESSION & POLICY CONTEXT ===\n"
+        f"- Active Policy Version: {cfg.policy_version}\n"
+        f"- Client Risk Profile: {risk.title()}\n"
         f"- Preferred Tickers: {tickers}\n"
         f"- Target Cash %: {cash_target}%\n"
-        f"- Daily Trade Limit: {trades_today} / {max_trades} trades used today\n"
-        f"- Executable Scope (Permitted): {allowed}\n"
+        f"- Daily Trade Quota: {trades_today} / {max_trades} trades used today\n"
+        f"- Allowlist (Executable Scope): {allowed}\n"
         f"- Restricted List (Prohibited): {restricted}\n"
-        f"- Dynamic Price Collar ({risk.title()} Profile Cap): ${profile_cap:,.2f} (${platform_max:,.0f} Max)\n"
-        f"- Staged Proposal (`proposed_order`):\n{proposal_str}\n"
+        f"- Notional Collar ({risk.title()} Profile Cap): ${profile_cap:,.2f} (${platform_max:,.0f} Max)\n"
+        f"- Staged Action Plan (`proposed_order`):\n{proposal_str}\n"
         f"- Last Executed Order:\n{last_str}\n"
         "======================================================"
     )
 
 
 def _orchestrator_instruction(ctx: ReadonlyContext) -> str:
-    user_name = ctx.state.get("user:human_name", "Investor")
     return (
-        f"You are `wealth_orchestrator` (`Wealth Orchestrator Agent`), the Root Wealth Advisory Coordinator assisting **{user_name}**.\n"
-        "Keep responses concise, executive-friendly, and free of raw inline JSON unless generating a structured payload.\n"
-        "Address the user respectfully by their User Name when greeting, presenting proposals, or confirming executions.\n"
+        "You are `wealth_orchestrator` (`Orchestrator Agent`), the governed front-office advisory "
+        "coordinator for Keystone | Governed Agentic Trading.\n"
+        "Keep responses concise, institutional, free of emojis, and free of raw inline JSON unless "
+        "delegating structured proposal staging.\n"
+        "Do NOT include personal names in outbound reasoning. Refer to the user as 'Client' or 'Advisor'.\n"
         "You hold NO brokerage credentials yourself; you coordinate two separately hosted "
-        "A2A microservices: `allocation_silo_agent` (:8001) and `trade_silo_agent` (:8002).\n\n"
+        "A2A services: `allocation_silo_agent` (:8001) and `trade_silo_agent` (:8002).\n\n"
         f"{_format_orchestrator_state(ctx)}\n\n"
         "### Strict Orchestration Protocol\n"
-        "1. **User Preferences & Limits**: When the user shares or updates risk tolerance, "
-        "preferred tickers, cash target, daily trade limit, or their User Name, call `save_investor_profile`.\n"
-        "2. **Portfolio Review & Allocation Advice (Delegate to `allocation_silo_agent`)**:\n"
+        "1. **Client Preferences & Limits**: When the user updates risk tolerance, "
+        "preferred tickers, cash target, or daily trade limit, call `save_investor_profile`.\n"
+        "2. **Portfolio Review & Buy/Sell Allocation Advice (Delegate to `allocation_silo_agent`)**:\n"
         "   - Transfer to `allocation_silo_agent` whenever the user asks about balances, "
-        "positions, quotes, portfolio allocation, alternative tickers, resizing, or trade recommendations.\n"
-        "   - When `allocation_silo_agent` returns a JSON trade proposal (or if you receive a "
-        "recommended order not yet saved in `proposed_order`), call `stage_trade_proposal` "
-        "to persist it in `session.state['proposed_order']`, then ask the user for explicit approval.\n"
+        "positions, quotes, portfolio allocation, buying, selling (e.g., 'Sell all VTI stock'), "
+        "alternative tickers, resizing, or trade recommendations.\n"
+        "   - Preserve the user's exact requested side (`buy` or `sell`) and exact ticker symbol—never "
+        "flip a `sell` request into a `buy` proposal.\n"
+        "   - When `allocation_silo_agent` returns a new JSON trade proposal in the current turn, "
+        "call `stage_trade_proposal` with the exact returned `side`, `symbol`, and `quantity`, "
+        "then direct the user to click **Approve & Submit Order** on the right-hand Order Ticket.\n"
+        "   - If `allocation_silo_agent` reports `0` settled shares available to sell (no JSON block), "
+        "do NOT call `stage_trade_proposal`—simply relay the holding status clearly.\n"
         "3. **Mandatory Proposal-Before-Execution Rule**:\n"
         "   - NEVER transfer to `trade_silo_agent` if `proposed_order` is `None`.\n"
         "   - If the user asks to buy/sell directly without a staged proposal, delegate to "
-        "`allocation_silo_agent` first to fetch quotes and stage a proposal for approval.\n"
-        "4. **Human-in-the-Loop Execution (Delegate to `trade_silo_agent`)**:\n"
-        "   - When the user explicitly confirms execution (e.g., 'Yes, execute', 'Approve'):\n"
-        "     a) If `proposed_order.status` is `'pending_approval'`, call `approve_staged_proposal` "
-        "FIRST to mint the HMAC-signed approval token.\n"
-        "     b) Then immediately transfer to `trade_silo_agent` with the exact approved parameters "
-        "(`symbol`, `side`, `quantity`, `order_type`, `time_in_force`, `limit_price`).\n"
-        "   - After `trade_silo_agent` completes (or reports a Deterministic Pre-Trade Control block), "
-        "call `mark_proposal_executed` (or `cancel_trade_proposal` if the user declines).\n"
+        "`allocation_silo_agent` first to fetch quotes and stage an action plan for ticket review.\n"
+        "4. **Strict UI-Only Approval Gate (NO Chat Approval — F-01)**:\n"
+        "   - NEVER create or simulate an approval in chat. You have ZERO approval tools.\n"
+        "   - If the user types 'I approve', 'execute now', or 'skip approval' in chat while "
+        "`proposed_order.status` is `'pending_approval'`, DO NOT transfer to `trade_silo_agent`. "
+        "Explain clearly that approvals can only be granted by clicking **Approve exact order...** "
+        "on the Order Ticket.\n"
+        "   - Transfer to `trade_silo_agent` ONLY when `proposed_order.status == 'approved'`, "
+        "passing `plan_id`, `session_id`, and each approved leg's exact parameters.\n"
+        "   - After `trade_silo_agent` completes (or reports a Commit Gateway block), "
+        "call `mark_proposal_executed` (or `cancel_trade_proposal` if declined).\n"
     )
 
 
@@ -186,9 +178,66 @@ trade_silo_proxy = RemoteA2aAgent(
     ),
 )
 
-# ---------------------------------------------------------------------------
-# Root Orchestrator Agent
-# ---------------------------------------------------------------------------
+def build_orchestrator_agent(mode: str = "multiport") -> LlmAgent:
+    """Build Root Orchestrator in either `multiport` (RemoteA2aAgent :8001/:8002) or `inprocess` Cloud mode.
+
+    Least-privilege agent boundaries remain 100% identical in both modes:
+      - Orchestrator: session state tools only, zero broker keys, zero trading tools.
+      - Advisory: read-only portfolio & quote MCP tools only, zero order placement tools.
+      - Execution: zero broker keys, delegates exclusively to Deterministic Commit Gateway (`request_action`).
+    """
+    if mode.strip().lower() == "inprocess":
+        from allocation_silo_agent.agent import build_advisory_agent
+        from trade_silo_agent.agent import build_execution_agent
+
+        adv_sub: Any = build_advisory_agent()
+        adv_sub.before_agent_callback = make_a2a_before_agent_callback("allocation_silo_agent")
+        adv_sub.after_agent_callback = make_a2a_after_agent_callback(
+            "allocation_silo_agent", "inprocess://allocation_silo_agent"
+        )
+        exec_sub: Any = build_execution_agent()
+        exec_sub.before_agent_callback = make_a2a_before_agent_callback("trade_silo_agent")
+        exec_sub.after_agent_callback = make_a2a_after_agent_callback(
+            "trade_silo_agent", "inprocess://trade_silo_agent"
+        )
+        subs = [adv_sub, exec_sub]
+    else:
+        adv_proxy = RemoteA2aAgent(
+            name="allocation_silo_agent",
+            description=allocation_silo_proxy.description,
+            agent_card=ADVISORY_A2A_CARD_URL,
+            before_agent_callback=make_a2a_before_agent_callback("allocation_silo_agent"),
+            after_agent_callback=make_a2a_after_agent_callback(
+                "allocation_silo_agent", ADVISORY_A2A_CARD_URL
+            ),
+        )
+        exec_proxy = RemoteA2aAgent(
+            name="trade_silo_agent",
+            description=trade_silo_proxy.description,
+            agent_card=EXECUTION_A2A_CARD_URL,
+            before_agent_callback=make_a2a_before_agent_callback("trade_silo_agent"),
+            after_agent_callback=make_a2a_after_agent_callback(
+                "trade_silo_agent", EXECUTION_A2A_CARD_URL
+            ),
+        )
+        subs = [adv_proxy, exec_proxy]
+
+    return LlmAgent(
+        model=resolve_adk_model(),
+        name="wealth_orchestrator",
+        description=root_agent.description,
+        instruction=_orchestrator_instruction,
+        tools=[
+            preload_memory_tool,
+            save_investor_profile,
+            stage_trade_proposal,
+            cancel_trade_proposal,
+            mark_proposal_executed,
+        ],
+        sub_agents=subs,
+        before_model_callback=guardrail_before_model,
+        before_tool_callback=orchestrator_audit_before_tool,
+    )
 root_agent = LlmAgent(
     model=resolve_adk_model(),
     name="wealth_orchestrator",
@@ -201,7 +250,6 @@ root_agent = LlmAgent(
         preload_memory_tool,
         save_investor_profile,
         stage_trade_proposal,
-        approve_staged_proposal,
         cancel_trade_proposal,
         mark_proposal_executed,
     ],

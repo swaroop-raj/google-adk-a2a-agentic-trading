@@ -18,7 +18,8 @@ from allocation_silo_agent.agent import (
     quote_and_allocation_advisor,
     root_agent as advisory_root,
 )
-from audit.approval import sign_human_approval
+from audit.approval import sign_action_plan_approval, sign_human_approval
+from execution_gateway.schemas import ActionPlan
 from trade_silo_agent.a2a_server import a2a_app as execution_a2a_app
 from trade_silo_agent.agent import root_agent as execution_root
 from trade_silo_agent.callbacks import (
@@ -29,7 +30,6 @@ from trade_silo_agent.callbacks import (
 from wealth_orchestrator.agent import root_agent as orchestrator_root
 from wealth_orchestrator.callbacks import guardrail_before_model
 from wealth_orchestrator.tools import (
-    approve_staged_proposal,
     cancel_trade_proposal,
     mark_proposal_executed,
     save_investor_profile,
@@ -72,9 +72,9 @@ def test_three_silo_topology_and_12_ticker_defaults(monkeypatch: pytest.MonkeyPa
     assert "place_stock_order" not in p2_mcp[0].tool_filter
 
     exec_mcp = [t for t in execution_root.tools if isinstance(t, McpToolset)]
-    assert len(exec_mcp) == 1
-    assert "get_stock_latest_quote" in exec_mcp[0].tool_filter
-    assert "place_stock_order" in exec_mcp[0].tool_filter
+    assert len(exec_mcp) == 0
+    exec_tool_names = [getattr(t, "__name__", getattr(t, "name", "")) for t in execution_root.tools]
+    assert exec_tool_names == ["request_action"]
     assert advisory_a2a_app is not None
     assert execution_a2a_app is not None
 
@@ -107,9 +107,16 @@ def test_orchestrator_profile_approval_and_proposal_lifecycle(
     assert staged["status"] == "proposal_staged"
     assert ctx.state["proposed_order"]["estimated_notional_usd"] == 1080.50
 
-    approved = approve_staged_proposal(tool_context=ctx)  # type: ignore[arg-type]
-    assert approved["status"] == "approved"
-    assert approved["approver_name"] == "Swaroop"
+    # F-01: Approval is minted exclusively by UI ActionPlan service, never by an LLM tool
+    orch_tool_names = [getattr(t, "__name__", getattr(t, "name", "")) for t in orchestrator_root.tools]
+    assert "approve_staged_proposal" not in orch_tool_names
+    plan_obj = ActionPlan.from_proposal_dict(
+        ctx.state["proposed_order"],
+        session_id="SES-TEST",
+        client_id="CLI-TEST",
+    )
+    token = sign_action_plan_approval(plan_obj, approver_name="Swaroop")
+    ctx.state["human_approval_token"] = token
     assert ctx.state["human_approval_token"]["approver_name"] == "Swaroop"
 
     done = mark_proposal_executed("ord-999", "filled", "Bought 2 VOO", tool_context=ctx)  # type: ignore[arg-type]

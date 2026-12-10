@@ -4,9 +4,10 @@ mcp>=2.3.0
 uv>=0.6.0
 litellm>=1.109.5
 pydantic>=2.10.0
+pydantic-settings>=2.8.0
 python-dotenv>=1.0.1
 httpx>=0.28.1
-streamlit>=1.42.0
+streamlit==1.68.0
 plotly>=6.0.0
 pandas>=2.2.0
 pytest>=8.0.0
