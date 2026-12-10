@@ -58,14 +58,43 @@ def resolve_alpaca_mcp_command() -> tuple[str, list[str]]:
     return "uvx", ["alpaca-mcp-server", "serve"]
 
 
-def _build_stdio_connection_params(timeout: float = 30.0) -> StdioConnectionParams:
-    command, args = resolve_alpaca_mcp_command()
-    env = dict(os.environ)
-    env["ALPACA_PAPER_TRADE"] = os.getenv("ALPACA_PAPER_TRADE", "true")
+_ALLOWED_STDIO_ENV_KEYS = (
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "UV_CACHE_DIR",
+    "UV_TOOL_DIR",
+    "VIRTUAL_ENV",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+)
+
+
+def build_scoped_readonly_mcp_env() -> dict[str, str]:
+    """Build strict allowlisted environment for `:8001` Read-Only MCP (never leaks LLM/HMAC secrets)."""
+    env: dict[str, str] = {}
+    for k in _ALLOWED_STDIO_ENV_KEYS:
+        if k in os.environ:
+            env[k] = os.environ[k]
+    env["ALPACA_PAPER_TRADE"] = "true"
     if "ALPACA_API_KEY" in os.environ:
         env["ALPACA_API_KEY"] = os.environ["ALPACA_API_KEY"]
     if "ALPACA_SECRET_KEY" in os.environ:
         env["ALPACA_SECRET_KEY"] = os.environ["ALPACA_SECRET_KEY"]
+    return env
+
+
+def _build_stdio_connection_params(timeout: float = 30.0) -> StdioConnectionParams:
+    command, args = resolve_alpaca_mcp_command()
+    env = build_scoped_readonly_mcp_env()
 
     return StdioConnectionParams(
         server_params=StdioServerParameters(command=command, args=args, env=env),

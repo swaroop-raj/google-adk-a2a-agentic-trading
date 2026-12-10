@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 38" fill="none">
+  <rect x="2" y="3" width="32" height="32" rx="7" fill="#17243D" stroke="#4C8DFF" stroke-width="1.8"/>
+  <path d="M18 9L26 15V23L18 29L10 23V15L18 9Z" fill="#4C8DFF" fill-opacity="0.22" stroke="#4C8DFF" stroke-width="1.8"/>
+  <circle cx="18" cy="19" r="3" fill="#4C8DFF"/>
+  <text x="43" y="18" fill="#F1F5F9" font-family="IBM Plex Sans, Segoe UI, sans-serif" font-size="14" font-weight="700" letter-spacing="1.4">KEYSTONE</text>
+  <text x="43" y="30" fill="#8FA1BD" font-family="IBM Plex Sans, Segoe UI, sans-serif" font-size="9.5" font-weight="400">Governed Agentic Trading</text>
+</svg>

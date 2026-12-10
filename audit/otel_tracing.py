@@ -108,7 +108,7 @@ def build_styled_agent_graph_dot(
         font = "#ecfdf5" if is_active else "#e2e8f0"
         style = "filled,rounded,dashed" if is_tool else "filled,rounded"
         penwidth = "2.2" if is_active else "1.2"
-        prefix = "🔧 " if is_tool else "✦ "
+        prefix = "[Tool] " if is_tool else "[Agent] "
         return (
             f'  "{node_id}" [label="{prefix}{label}", shape=box, style="{style}", '
             f'fillcolor="{fill}", color="{border}", fontcolor="{font}", penwidth={penwidth}, '
@@ -133,7 +133,6 @@ def build_styled_agent_graph_dot(
         _node_style("preload_memory", "preload_memory", is_tool=True),
         _node_style("save_investor_profile", "save_investor_profile", is_tool=True),
         _node_style("stage_trade_proposal", "stage_trade_proposal", is_tool=True),
-        _node_style("approve_staged_proposal", "approve_staged_proposal", is_tool=True),
         _node_style("cancel_trade_proposal", "cancel_trade_proposal", is_tool=True),
         _node_style("mark_proposal_executed", "mark_proposal_executed", is_tool=True),
         _edge_style("wealth_orchestrator", "allocation_silo_agent", label="A2A :8001"),
@@ -141,7 +140,6 @@ def build_styled_agent_graph_dot(
         _edge_style("wealth_orchestrator", "preload_memory", is_tool=True),
         _edge_style("wealth_orchestrator", "save_investor_profile", is_tool=True),
         _edge_style("wealth_orchestrator", "stage_trade_proposal", is_tool=True),
-        _edge_style("wealth_orchestrator", "approve_staged_proposal", is_tool=True),
         _edge_style("wealth_orchestrator", "cancel_trade_proposal", is_tool=True),
         _edge_style("wealth_orchestrator", "mark_proposal_executed", is_tool=True),
     ]
@@ -163,13 +161,17 @@ def build_styled_agent_graph_dot(
                 _edge_style("quote_and_allocation_advisor", "mcp_readonly_quotes", is_tool=True),
                 "  }",
                 '  subgraph cluster_execution {',
-                '    label="Silo 3: Trade Execution Agent (:8002)";',
+                '    label="Silo 3: Execution Agent (:8002) & Commit Gateway (F-11)";',
                 '    fontcolor="#fcd34d"; fontsize=10; fontname="Segoe UI";',
                 '    style="rounded,dashed"; color="#b45309"; bgcolor="#0f172a";',
-                _node_style("pre_trade_controls", "6 Deterministic Pre-Trade Controls"),
-                _node_style("mcp_place_stock_order", "MCP: place_stock_order / get_orders", is_tool=True),
-                _edge_style("trade_silo_agent", "pre_trade_controls", label="before_tool"),
-                _edge_style("pre_trade_controls", "mcp_place_stock_order", is_tool=True),
+                _node_style("request_action", "request_action (No Broker Keys)", is_tool=True),
+                _node_style("commit_gateway", "Deterministic Commit Gateway (Sole Key Holder)"),
+                _node_style("pre_trade_controls", "5-Step Policy Gate & Duplicate Check"),
+                _node_style("alpaca_paper_rest", "Alpaca Paper REST API (/v2/orders)", is_tool=True),
+                _edge_style("trade_silo_agent", "request_action", is_tool=True),
+                _edge_style("request_action", "commit_gateway", label="ActionRequest"),
+                _edge_style("commit_gateway", "pre_trade_controls", label="verify"),
+                _edge_style("pre_trade_controls", "alpaca_paper_rest", is_tool=True, label="PASS: commit"),
                 "  }",
             ]
         )

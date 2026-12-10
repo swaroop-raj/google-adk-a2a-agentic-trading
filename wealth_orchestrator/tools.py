@@ -5,10 +5,10 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import os
 from typing import Any
+import uuid
 
 from google.adk.tools.tool_context import ToolContext
 
-from audit.approval import sign_human_approval
 from audit.schemas import (
     AuditHumanAction,
     AuditIdentity,
@@ -17,6 +17,8 @@ from audit.schemas import (
     ImmutableAuditRecord,
 )
 from audit.store import get_audit_store
+from common.model_registry import get_agent_model_metadata
+from common.settings import get_settings
 
 _VALID_RISK_LEVELS = ("conservative", "moderate", "aggressive")
 _VALID_SIDES = ("buy", "sell")
@@ -24,28 +26,28 @@ _VALID_ORDER_TYPES = ("market", "limit")
 _VALID_TIF = ("day", "gtc", "ioc", "fok")
 
 
-def _current_model_name() -> str:
-    model_id = os.getenv("ADK_MODEL", "openrouter/openai/gpt-4.1").strip()
-    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-    if (
-        openrouter_key
-        and not openrouter_key.startswith("PASTE_")
-        and not model_id.startswith("openrouter/")
-    ):
-        return f"openrouter/{model_id}"
-    return model_id
-
-
 def _extract_identity(tool_context: ToolContext | None) -> AuditIdentity:
+    meta = get_agent_model_metadata("wealth_orchestrator")
+    cfg = get_settings()
     if tool_context is None:
-        return AuditIdentity(agent_id="wealth_orchestrator", model_name=_current_model_name())
+        return AuditIdentity(
+            agent_id="wealth_orchestrator",
+            model_name=meta["model_id"],
+            model_version=meta["model_version"],
+            provider=meta["provider"],
+            policy_version=cfg.policy_version,
+        )
     st = tool_context.state
     return AuditIdentity(
         agent_id="wealth_orchestrator",
-        model_name=_current_model_name(),
+        model_name=meta["model_id"],
+        model_version=meta["model_version"],
+        provider=meta["provider"],
+        policy_version=cfg.policy_version,
         client_id=str(st.get("user:client_id", "local-client")),
         session_id=str(st.get("session_id", "default-session")),
         human_name=str(st.get("user:human_name", "Investor")),
+        actor_role=str(st.get("user:actor_role", "Advisor")),
     )
 
 
@@ -174,7 +176,10 @@ def stage_trade_proposal(
     )
     qty_norm = int(quantity) if float(quantity).is_integer() else float(quantity)
     est_notional = round(float(quantity) * effective_price, 2)
-    proposal_id = f"PROP-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
+    proposal_id = (
+        f"PROP-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-"
+        f"{uuid.uuid4().hex[:4].upper()}"
+    )
 
     proposal = {
         "proposal_id": proposal_id,
@@ -220,105 +225,6 @@ def stage_trade_proposal(
         "status": "proposal_staged",
         "awaiting_human_approval": True,
         "proposed_order": proposal,
-    }
-
-
-def approve_staged_proposal(
-    approver_name: str = "",
-    tool_context: ToolContext | None = None,
-) -> dict[str, Any]:
-    """Mint an HMAC-signed Human Approval token for the staged `proposed_order`.
-
-    Call this ONLY after the human user has explicitly confirmed they want to execute
-    the currently staged `proposed_order`.
-
-    Args:
-        approver_name: Name of the human approving the order (defaults to `user:human_name`).
-    """
-    if tool_context is None:
-        return {"status": "error", "reason": "Missing ToolContext."}
-
-    proposed = tool_context.state.get("proposed_order")
-    if not isinstance(proposed, dict) or proposed.get("status") not in ("pending_approval", "approved"):
-        return {"status": "error", "reason": "No pending `proposed_order` to approve."}
-
-    human_name = (
-        approver_name.strip()
-        or str(tool_context.state.get("user:human_name", "")).strip()
-        or "Investor"
-    )
-    client_id = str(tool_context.state.get("user:client_id", "local-client"))
-    session_id = str(tool_context.state.get("session_id", "default-session"))
-    max_trades = int(
-        tool_context.state.get(
-            "user:max_trades_per_day",
-            os.getenv("DEFAULT_MAX_TRADES_PER_DAY", "5"),
-        )
-    )
-    risk_tolerance = str(
-        tool_context.state.get("user:risk_tolerance", "moderate")
-    ).strip().lower()
-
-    token = sign_human_approval(
-        proposal_id=str(proposed["proposal_id"]),
-        symbol=str(proposed["symbol"]),
-        side=str(proposed["side"]),
-        quantity=float(proposed["quantity"]),
-        approver_name=human_name,
-        client_id=client_id,
-        session_id=session_id,
-    )
-
-    updated_proposal = dict(proposed)
-    updated_proposal["status"] = "approved"
-    updated_proposal["approved_by"] = human_name
-    updated_proposal["approved_at_utc"] = token["approved_at_utc"]
-    tool_context.state["proposed_order"] = updated_proposal
-    tool_context.state["human_approval_token"] = token
-
-    rec_str = (
-        f"{proposed['side'].upper()} {proposed['quantity']} {proposed['symbol']} "
-        f"@ {proposed['order_type'].upper()} (~${proposed['estimated_notional_usd']:,.2f})"
-    )
-    try:
-        get_audit_store().append_record(
-            ImmutableAuditRecord(
-                event_type="HUMAN_ACTION",
-                correlation_id=str(proposed["proposal_id"]),
-                identity=_extract_identity(tool_context),
-                reasoning=AuditReasoning(
-                    recommendation=rec_str,
-                    rationale_summary=str(proposed.get("rationale", "")),
-                ),
-                tool_call=AuditToolCall(
-                    call_type="FUNCTION",
-                    tool_name="approve_staged_proposal",
-                    parameters={
-                        "proposal_id": proposed["proposal_id"],
-                        "approver_name": human_name,
-                        "risk_tolerance": risk_tolerance,
-                        "max_trades_per_day": max_trades,
-                    },
-                    response=token,
-                ),
-                human_action=AuditHumanAction(
-                    approver_name=human_name,
-                    approver_client_id=client_id,
-                    action_type="TRADE_APPROVED",
-                    approval_timestamp_utc=token["approved_at_utc"],
-                    approval_signature=token["signature"],
-                    signature_verified=True,
-                ),
-            )
-        )
-    except Exception:
-        pass
-
-    return {
-        "status": "approved",
-        "approver_name": human_name,
-        "approved_at_utc": token["approved_at_utc"],
-        "proposal_id": proposed["proposal_id"],
     }
 
 

@@ -17,8 +17,8 @@ _REPO_ROOT = _PACKAGE_DIR.parent
 load_dotenv(_REPO_ROOT / ".env", override=False)
 load_dotenv(_PACKAGE_DIR / ".env", override=True)
 
-# Includes `get_stock_latest_quote` so Process 3 independently verifies live market price
-# before `place_stock_order` passes the $1,000 notional cap guardrail.
+# Legacy MCP list retained only for backward-compatible unit tests of `callbacks.py`;
+# `trade_silo_agent.root_agent` attaches ZERO MCP tools and ZERO broker credentials (`F-11`).
 EXECUTION_ALPACA_TOOLS: list[str] = [
     "get_stock_latest_quote",
     "get_latest_quote",
@@ -26,6 +26,16 @@ EXECUTION_ALPACA_TOOLS: list[str] = [
     "get_orders",
     "get_order_by_id",
 ]
+
+FORBIDDEN_BROKER_ENV_KEYS = ("ALPACA_API_KEY", "ALPACA_SECRET_KEY", "APCA_API_KEY_ID", "APCA_API_SECRET_KEY")
+
+
+def build_keyfree_execution_agent_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return environment dictionary with all broker credentials stripped (`F-11`)."""
+    source = dict(base_env if base_env is not None else os.environ)
+    for k in FORBIDDEN_BROKER_ENV_KEYS:
+        source.pop(k, None)
+    return source
 
 
 def resolve_alpaca_mcp_command() -> tuple[str, list[str]]:

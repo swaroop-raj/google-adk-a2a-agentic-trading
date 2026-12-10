@@ -7,12 +7,82 @@ open positions, and order fills immediately inside Streamlit.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import os
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
 PAPER_TRADING_BASE_URL = "https://paper-api.alpaca.markets"
+_US_EASTERN = ZoneInfo("America/New_York")
+
+
+def _estimate_us_regular_market_open(now_utc: datetime | None = None) -> bool:
+    """Fallback regular US market hours check (Mon-Fri 09:30-16:00 America/New_York)."""
+    dt_utc = now_utc or datetime.now(timezone.utc)
+    dt_et = dt_utc.astimezone(_US_EASTERN)
+    if dt_et.weekday() >= 5:
+        return False
+    minutes = dt_et.hour * 60 + dt_et.minute
+    return (9 * 60 + 30) <= minutes < (16 * 60)
+
+
+def fetch_alpaca_market_clock() -> dict[str, Any]:
+    """Fetch US market open/closed clock from Alpaca `/v2/clock` with deterministic fallback."""
+    headers, err = _alpaca_headers()
+    base_url = os.getenv("ALPACA_PAPER_BASE_URL", PAPER_TRADING_BASE_URL).rstrip("/")
+    if not err:
+        try:
+            with httpx.Client(timeout=4.0, headers=headers) as client:
+                resp = client.get(f"{base_url}/v2/clock")
+                if resp.status_code == 200:
+                    data = resp.json()
+                    is_open = bool(data.get("is_open", False))
+                    return {
+                        "is_open": is_open,
+                        "label": "Open" if is_open else "Closed",
+                        "next_open": str(data.get("next_open", "")),
+                        "next_close": str(data.get("next_close", "")),
+                        "source": "alpaca_clock_api",
+                    }
+        except Exception:
+            pass
+
+    est_open = _estimate_us_regular_market_open()
+    return {
+        "is_open": est_open,
+        "label": "Open" if est_open else "Closed",
+        "next_open": "",
+        "next_close": "",
+        "source": "nyse_schedule_fallback",
+    }
+
+
+def format_institutional_order_status(raw_status: str, *, market_is_open: bool | None = None) -> str:
+    """Translate raw Alpaca status codes so viewers never see `'new'` or `'pending_new'` (`F-04`)."""
+    norm = (raw_status or "").strip().lower()
+    is_open = _estimate_us_regular_market_open() if market_is_open is None else market_is_open
+
+    if norm in ("pending_new", "new", "accepted", "accepted_for_bidding", "submitted"):
+        if not is_open:
+            return "Queued for market open"
+        if norm == "submitted":
+            return "Submitted"
+        return "Accepted"
+    if norm == "partially_filled":
+        return "Partially filled"
+    if norm == "filled":
+        return "Filled"
+    if norm in ("canceled", "cancelled", "pending_cancel"):
+        return "Cancelled"
+    if norm == "rejected":
+        return "Rejected"
+    if norm == "expired":
+        return "Expired"
+    if norm == "blocked":
+        return "Blocked"
+    return norm.replace("_", " ").title() if norm else "Submitted"
 
 
 def _alpaca_headers() -> tuple[dict[str, str], str | None]:
@@ -136,7 +206,9 @@ def fetch_live_alpaca_dashboard(orders_limit: int = 25) -> dict[str, Any]:
                 "limit_price": (
                     round(float(limit_px), 2) if limit_px not in (None, "") else None
                 ),
+                "client_order_id": o.get("client_order_id", ""),
                 "status": o.get("status", ""),
+                "display_status": format_institutional_order_status(str(o.get("status", ""))),
             }
         )
 
