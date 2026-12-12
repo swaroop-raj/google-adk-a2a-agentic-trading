@@ -5,6 +5,9 @@
 | Document Control | Details |
 | :--- | :--- |
 | **Document Status** | Institutional Reference Build `v1.1` · Active Governance Policy `POL-2026.12-r3` · Sandbox Account `PA-DEMO-01` |
+| **Designed By** | **Swaroop Raj Gunisity** ([LinkedIn](https://www.linkedin.com/in/swaroopraj)) |
+| **Essay & Newsletter** | [The Agent That Advises Should Never Hold the Keys](https://www.linkedin.com/pulse/agent-advises-should-never-hold-keys-swaroop-raj-gunisity-do1sf/) · [Decoded Newsletter](https://www.linkedin.com/newsletters/decoded-7451699536416374784/) |
+| **Build Methodology** | Human-designed research, product features, guided scenarios, architecture, controls & governance; code generated via AI-SDLC (Antigravity) and verified by 31 automated tests |
 | **Intended Audience** | Principal Architects, Staff Engineers, CTOs, Chief Risk & Compliance Officers, Lead TPMs |
 | **Agent & Protocol Stack** | Google ADK (`google-adk >= 2.15.1`), Google A2A Protocol (`a2a-sdk >= 1.4.0`, JSON-RPC 2.0), MCP (`mcp >= 2.3.0`, `stdio`), In-Process `LiteLlm` + Pinned OpenRouter (`openai/gpt-4.1` · `gpt-4.1-2025-04-14`, `allow_fallbacks: false`) |
 | **Execution & Control Plane** | Non-LLM Python **Deterministic Commit Gateway** (`execution_gateway/`), Alpaca Paper Trading REST v2 (`https://paper-api.alpaca.markets/v2`), 3-Scope Kill Switch, Single-Use 5-Minute `v2` HMAC-SHA256 `ActionPlan` Tokens |
@@ -25,7 +28,7 @@ Enterprise adoption of AI agents in wealth management, institutional trading, tr
 
 Most agent prototypes fail this review because they rely on **prompt-level obedience** inside a **monolithic agent** holding both read and write credentials. A single indirect prompt injection, retried tool call, or hallucinated quantity can trigger an unauthorized market order.
 
-### Architectural Thesis: *"Least Privilege Is Wiring, Not a Prompt Instruction."*
+### 1.1 Architectural Thesis: *"Least Privilege Is Wiring, Not a Prompt Instruction."*
 
 **Keystone `v1.1`** separates **probabilistic reasoning** from **deterministic execution authority** across a hard vertical trust boundary:
 
@@ -34,7 +37,7 @@ Most agent prototypes fail this review because they rely on **prompt-level obedi
 3. **`ACT & CHECK` — Key-Free Execution Silo (`:8002` A2A) + Deterministic Commit Gateway (`execution_gateway/`)**: The Execution Silo plans *how* to sequence multi-leg plans through a single tool, `request_action()`, with zero direct broker tools. Only the non-LLM **Deterministic Commit Gateway** (`BrokerCredentialHolder`) holds Alpaca Paper trading credentials and submits orders—after passing the **5-Stage Commit Pipeline (9 Atomic Controls)** and deterministic `client_order_id` deduplication.
 4. **`CONTROL TOWER, AUDIT & MODEL PLANES`**: An independent 3-scope **Kill Switch** (`Agent`, `Account`, `Firm`) backed by shared SQLite `WAL` state halts the Commit Gateway directly with Four-Eyes Compliance Resume; every decision produces a **6-step SHA-256 Order Evidence Pack** stamped with the pinned model version (`gpt-4.1-2025-04-14`).
 
-### Architecture Evolution: `v1.0` Prototype vs. Shipped `v1.1` Build
+### 1.2 Architecture Evolution: `v1.0` Prototype vs. Shipped `v1.1` Build
 
 | Governance Dimension | Initial `v1.0` Prototype | Shipped `v1.1` Institutional Build | Architectural Impact |
 | :--- | :--- | :--- | :--- |
@@ -45,6 +48,15 @@ Most agent prototypes fail this review because they rely on **prompt-level obedi
 | **Auditability** | Chronological event table only. | **6-Step Order Evidence Pack** (`Proposal -> Policy -> Approval -> Submission -> Fill -> Chain`) + `FillReconciler` + JSON/HTML export. | Reconstructs full end-to-end lineage per order in `<= 2` clicks. |
 | **Model Governance** | Single `.env` model string. | Per-agent **Model Registry** pinning `openai/gpt-4.1` (`allow_fallbacks: false`, `data_collection: "deny"`), visitor PII redaction, and per-agent daily spend caps. | Fails closed on model outage (`"Advisory unavailable, no proposal made"`); 100% model attribution. |
 | **Deployment Portability** | Local 3-port setup only. | Dual runtime via `KEYSTONE_MODE` (`multiport` across `:8501/:8001/:8002` or single-container `inprocess`). | Identical tool filters, callbacks, and trust boundaries locally and in single-port cloud containers. |
+
+### 1.3 Design Ownership & AI-SDLC Engineering Methodology
+
+This reference implementation draws an explicit boundary between **human-designed research, architecture, and governance** and **AI-assisted code generation**:
+
+| Responsibility | Owner / Method |
+| :--- | :--- |
+| **Market analysis & research, product features, guided scenarios, siloed architecture, 9 deterministic controls, kill-switch & four-eyes governance, risk policies, and verification criteria** | Designed by **Swaroop Raj Gunisity** |
+| **Python service code, Streamlit UI implementation, and test scaffolding** | Generated via an **AI-SDLC workflow using Antigravity**, steered by these specifications and validated by 31 automated `pytest` and Streamlit `AppTest` checks |
 
 ---
 
@@ -401,5 +413,5 @@ Executed via `pytest -v` and enforced in CI ([.github/workflows/ci.yml](../.gith
 ---
 
 ### References
-- **Author**: Swaroop Raj Gunisity (`linkedin.com/in/swaroopraj`)
+- **Designed By**: Swaroop Raj Gunisity ([LinkedIn](https://www.linkedin.com/in/swaroopraj))
 - **Architectural Essays**: [The Agent That Advises Should Never Hold the Keys](https://www.linkedin.com/pulse/agent-advises-should-never-hold-keys-swaroop-raj-gunisity-do1sf/) · [Decoded Newsletter](https://www.linkedin.com/newsletters/decoded-7451699536416374784/)
