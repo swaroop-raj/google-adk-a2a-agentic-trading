@@ -1,21 +1,31 @@
+<!-- agent:brain -->
+<!-- Commit convention: Conventional Commits with agent scope -->
+<!-- Format: type(agent:brain): description -->
+<!-- Tags: semantic versioning (v0.1.0, v1.0.0) -->
+<!-- Branch: main (PRs for all changes) -->
+
 # Keystone | Governed Agentic Trading
 ### *Three Services. Zero Keys for Agents. One Deterministic Commit Gateway.*
 
 [![Google ADK](https://img.shields.io/badge/Google_ADK-2.15%2B-4285F4?logo=google)](https://google.github.io/adk-docs/)
 [![Protocol: A2A + MCP](https://img.shields.io/badge/Protocols-A2A_%2B_MCP-10b981)](#architecture--duty-zone-separation)
 [![Brokerage: Alpaca Paper](https://img.shields.io/badge/Venue-Alpaca_Paper_API_v2-F59E0B)](https://alpaca.markets/)
-[![Audit: SHA-256 Evidence Packs](https://img.shields.io/badge/Audit_Ledger-SHA--256_Evidence_Packs-6366f1)](#control-tower-kill-switch--evidence-packs)
+[![Audit: SHA-256 Evidence Packs](https://img.shields.io/badge/Audit_Ledger-SHA--256_Evidence_Packs-6366f1)](#control-tower-kill-switch--7-page-institutional-ui)
 [![Tests: 31 Passing](https://img.shields.io/badge/Verification-31_Automated_Tests-2FB37A)](#quick-start--verification)
 
 An institutional reference build (`v1.1`, policy `POL-2026.12-r3`) demonstrating how to deploy **AI agents in regulated financial workflows** where an agent can advise on trades **without ever holding brokerage keys or approval authority**. Built with **Google Agent Development Kit (`google-adk`)**, **Agent-to-Agent (`A2A`)** isolation, **Model Context Protocol (`MCP`)** read-only scoping, a non-LLM **Deterministic Commit Gateway**, and **Alpaca Paper Trading** (`paper-api.alpaca.markets/v2`).
 
-- **Built by**: **Swaroop Raj Gunisity** — Technical Program Leader | Transformation Leader ([LinkedIn](https://www.linkedin.com/in/swaroopraj))
-- **Architectural Essay & Newsletter**: [The Agent That Advises Should Never Hold the Keys](https://www.linkedin.com/pulse/agent-advises-should-never-hold-keys-swaroop-raj-gunisity-do1sf/) · [Decoded Newsletter](https://www.linkedin.com/newsletters/decoded-7451699536416374784/)
+- **Designed by**: **Swaroop Raj Gunisity** — Technical Program Leader | Transformation Leader ([LinkedIn](https://www.linkedin.com/in/swaroopraj))
+- **Essay & Newsletter**: [The Agent That Advises Should Never Hold the Keys](https://www.linkedin.com/pulse/agent-advises-should-never-hold-keys-swaroop-raj-gunisity-do1sf/) · [Decoded Newsletter](https://www.linkedin.com/newsletters/decoded-7451699536416374784/)
 - **Full Technical Handbook (CTOs, COOs, Risk Officers & Lead TPMs)**: **[`docs/TECHNICAL_SPECIFICATIONS.md`](docs/TECHNICAL_SPECIFICATIONS.md)**
+
+> [!NOTE]
+> **Design Ownership & Build Methodology**
+> All market analysis and research, product features, guided scenarios, multi-agent siloed architecture, deterministic controls, governance workflows, and overall system design were designed by **Swaroop Raj Gunisity**. Application code and test scaffolding were generated via an **AI-SDLC workflow using Antigravity**, guided by these specifications and validated against 31 automated governance and regression tests.
 
 ---
 
-![Three services. Only one can trade. — Agentic Trading Architecture](docs/assets/architecture-diagram.jpg)
+![Keystone Enterprise Reference Architecture v1.2](docs/assets/enterprise-reference-architecture.svg)
 
 ---
 
@@ -48,8 +58,8 @@ Every action reaching `CommitGateway.execute()` is evaluated in Python *outside*
 | :--- | :--- | :--- | :--- |
 | **1** | **Kill switch** | Checked first across `Firm`, `Agent`, and `Account` scopes; blocks immediately (`HALTED`) without agent cooperation. | Compliance |
 | **2** | **Action catalog** | Enforces autonomy per action type (`Read`, `Reduce risk`, `Change within bounds`, `Add exposure`, and `Never` -> `ACTION_NOT_IN_CATALOG`). | Compliance |
-| **3** | **Paper-only venue** | Asserts `ALPACA_PAPER_TRADE=true` and rejects any non-paper `alpaca.markets` base URL. | Trading Operations |
-| **4** | **Approved plan & token** | Verifies single-use 5-minute UI HMAC-SHA256 signature and exact field-by-field `ActionPlan` leg match (`OUTSIDE_APPROVED_PLAN`). | Approver of Record |
+| **3** | **Approved plan & token** | Verifies single-use 5-minute UI HMAC-SHA256 signature and exact field-by-field `ActionPlan` leg match (`OUTSIDE_APPROVED_PLAN`). | Approver of Record |
+| **4** | **Paper-only venue** | Asserts `ALPACA_PAPER_TRADE=true` and rejects any non-paper `alpaca.markets` base URL (`PAPER_ONLY_VIOLATION`). | Trading Operations |
 | **5** | **Restricted list** | Precedence blocklist (`GME, AMC, TQQQ, SQQQ, COIN, UVXY`) overriding even wildcard allowlists. | Compliance |
 | **6** | **Allowlist** | 12-ticker liquid ETF & blue-chip universe (`VOO, SPY, QQQ, VTI, BND, SCHD, AAPL, MSFT, NVDA, GOOGL, AMZN, JPM`). | Risk |
 | **7** | **Quote freshness & price bounds** | Market-session-aware `/v2/clock` quote age check (`<= 60s` during regular NYSE hours) + `±1.0%` market band / `±3%–5%` limit collars. | Risk |
@@ -123,6 +133,7 @@ Opens **http://localhost:8501** and automatically supervises standalone A2A serv
 ├── docs/
 │   ├── TECHNICAL_SPECIFICATIONS.md  # Complete Executive & Principal Architecture Specification Handbook
 │   ├── RELEASE_PROGRESS.md          # Incremental engineering build & verification log
-│   └── assets/architecture-diagram.jpg
+│   └── assets/
+│       └── enterprise-reference-architecture.svg  # Horizontal Enterprise Reference Architecture (v1.2)
 └── tests/                           # 31 Automated pytest + Streamlit AppTest governance, isolation & lint tests
 ```
