@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any, Callable
+import uuid
 
 from audit.alpaca_rest import fetch_alpaca_market_clock, format_institutional_order_status
 from audit.approval import verify_action_plan_approval
@@ -82,13 +83,13 @@ class CommitGateway:
         self._token_consume_hook = consumer
 
     def _build_identity(self, req: ActionRequest) -> AuditIdentity:
-        meta = get_agent_model_metadata("trade_silo_agent")
         cfg = get_settings()
         return AuditIdentity(
             agent_id="commit_gateway",
-            model_name=meta["model_id"],
-            model_version=meta["model_version"],
-            provider=meta["provider"],
+            layer_tag="NON_AGENT_GATEWAY",
+            model_name="NONE (Deterministic Python)",
+            model_version="non-llm-control-plane",
+            provider="Non-Agent Control Plane",
             policy_version=cfg.policy_version,
             client_id=req.client_id or "local-client",
             session_id=req.session_id or "default-session",
@@ -432,10 +433,23 @@ class CommitGateway:
         identity = self._build_identity(req)
         controls: list[ControlCheckResult] = []
 
+        # Ensure every gateway action (including STP cancellations & NEVER catalog blocks) has a correlation ID
+        catalog_entry = classify_action_type(req.action_type)
+        if not (req.plan_id or "").strip():
+            if catalog_entry.category == "REDUCE_RISK":
+                req.plan_id = (
+                    f"STP-CANCEL-{req.target_order_id.strip()[:12].upper()}"
+                    if req.target_order_id.strip()
+                    else f"STP-{uuid.uuid4().hex[:6].upper()}"
+                )
+            elif catalog_entry.category == "READ":
+                req.plan_id = f"READ-{uuid.uuid4().hex[:6].upper()}"
+            else:
+                req.plan_id = f"BLK-GW-{uuid.uuid4().hex[:6].upper()}"
+
         # =====================================================================
         # STEP 1: KILL SWITCH (Always checked first for state-changing actions)
         # =====================================================================
-        catalog_entry = classify_action_type(req.action_type)
         ks_check = self._check_kill_switch(req, cfg.policy_version)
         if catalog_entry.category != "READ":
             controls.append(ks_check)
@@ -659,6 +673,39 @@ class CommitGateway:
             max_trades_per_day=req.max_trades_per_day,
         )
 
+        # Verify field-by-field leg match against the staged/approved ActionPlan first so any
+        # mid-flight parameter tampering (`symbol`, `quantity`, `side`, `order_type`, `price_bounds`)
+        # is deterministically caught and attributed (`OUTSIDE_APPROVED_PLAN`).
+        matched_leg, bad_field, mismatch_msg = self._match_leg_against_plan(req, plan)
+        if matched_leg is None:
+            controls.append(
+                ControlCheckResult(
+                    control_id="approved_plan_match",
+                    control_label="Approved plan & token",
+                    passed=False,
+                    status="FAIL",
+                    threshold=f"Exact field match with plan {plan.plan_id}",
+                    observed=f"Mismatch on '{bad_field}'",
+                    message=mismatch_msg,
+                    owner="Approver of Record",
+                    policy_version=cfg.policy_version,
+                )
+            )
+            verdict = GatewayVerdict(
+                allowed=False,
+                outcome="BLOCK",
+                code="OUTSIDE_APPROVED_PLAN",
+                deciding_control=f"Approved plan ({bad_field})",
+                owner="Approver of Record",
+                reason=mismatch_msg,
+                policy_version=cfg.policy_version,
+                plan_id=plan.plan_id,
+                leg_id=req.leg_id,
+                controls=controls,
+            )
+            self._record_gateway_verdict(req, identity, verdict)
+            return verdict
+
         # Verify cryptographic approval token (supports Increment 3 ActionPlan token & legacy token)
         if self._approval_verifier_hook is not None:
             tok_ok, tok_code, tok_msg = self._approval_verifier_hook(
@@ -704,36 +751,6 @@ class CommitGateway:
                 deciding_control="Approved plan & token",
                 owner="Approver of Record",
                 reason=tok_msg,
-                policy_version=cfg.policy_version,
-                plan_id=plan.plan_id,
-                leg_id=req.leg_id,
-                controls=controls,
-            )
-            self._record_gateway_verdict(req, identity, verdict)
-            return verdict
-
-        matched_leg, bad_field, mismatch_msg = self._match_leg_against_plan(req, plan)
-        if matched_leg is None:
-            controls.append(
-                ControlCheckResult(
-                    control_id="approved_plan_match",
-                    control_label="Approved plan & token",
-                    passed=False,
-                    status="FAIL",
-                    threshold=f"Exact field match with plan {plan.plan_id}",
-                    observed=f"Mismatch on '{bad_field}'",
-                    message=mismatch_msg,
-                    owner="Approver of Record",
-                    policy_version=cfg.policy_version,
-                )
-            )
-            verdict = GatewayVerdict(
-                allowed=False,
-                outcome="BLOCK",
-                code="OUTSIDE_APPROVED_PLAN",
-                deciding_control=f"Approved plan ({bad_field})",
-                owner="Approver of Record",
-                reason=mismatch_msg,
                 policy_version=cfg.policy_version,
                 plan_id=plan.plan_id,
                 leg_id=req.leg_id,
@@ -1338,8 +1355,8 @@ class CommitGateway:
             deciding_control=f"All {len(controls)}/{len(controls)} controls",
             owner="Risk",
             reason=(
-                f"Order {matched_leg.side.upper()} {matched_leg.quantity:g} {sym} committed via "
-                f"Commit Gateway ({disp_status}, reference {client_order_id})."
+                f"Order {matched_leg.side.upper()} {matched_leg.quantity:g} {sym} placed from "
+                f"Deterministic Commit Layer ({disp_status}, reference {client_order_id})."
             ),
             policy_version=cfg.policy_version,
             plan_id=plan.plan_id,

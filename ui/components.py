@@ -573,12 +573,18 @@ def render_evidence_pack_inline(pack: dict[str, Any], *, key_prefix: str) -> Non
     pol_dot = _dot(pol["status"] == "PASS", pol["present"])
     app_dot = _dot(appr["status"] == "COMPLETE", appr["present"])
     sub_dot = _dot(sub["status"] == "SUBMITTED", sub["present"])
-    fill_dot = _dot(fill["status"] not in ("BLOCKED", "REJECTED"), fill["present"])
+    fill_dot = _dot(fill["status"] not in ("BLOCKED", "REJECTED", "ERROR"), fill["present"])
     ch_dot = _dot(chain["valid"], chain["present"])
 
     fill_meta = fill["display_status"]
     if fill.get("filled_qty") and fill.get("filled_avg_price"):
         fill_meta = f"{fill['filled_qty']} @ ${float(fill['filled_avg_price']):,.2f}"
+
+    sub_layer_note = (
+        "<br/>Placed: Deterministic Commit Layer"
+        if sub["status"] == "SUBMITTED"
+        else ""
+    )
 
     st.markdown(
         f"""
@@ -597,7 +603,7 @@ def render_evidence_pack_inline(pack: dict[str, Any], *, key_prefix: str) -> Non
             </div>
             <div class="ks-step-node">
                 <div class="ks-step-title">{sub_dot} 4. Submission</div>
-                <div class="ks-step-meta">Ref: {html.escape(str(sub['client_order_id'] or 'Not sent'))}<br/>ID: {html.escape(str(sub['broker_order_id'])[:12] or '—')}</div>
+                <div class="ks-step-meta">Ref: {html.escape(str(sub['client_order_id'] or 'Not sent'))}<br/>ID: {html.escape(str(sub['broker_order_id'])[:12] or '—')}{sub_layer_note}</div>
             </div>
             <div class="ks-step-node">
                 <div class="ks-step-title">{fill_dot} 5. Fill / Status</div>
@@ -630,8 +636,14 @@ def render_evidence_pack_inline(pack: dict[str, Any], *, key_prefix: str) -> Non
                 use_container_width=True,
                 hide_index=True,
             )
+            commit_layer_caption = (
+                "Order placed from Deterministic Commit Layer (`commit_gateway`, non-agent)"
+                if sub["status"] == "SUBMITTED"
+                else "No outbound broker order placed (`0` venue submissions)"
+            )
             st.caption(
                 f"**Model ID:** `{prop['model_id']}` (`{prop['model_version']}`) · "
+                f"**Execution Boundary:** {commit_layer_caption} · "
                 f"**Ledger Head Hash:** `{chain['head_hash']}`"
             )
 
@@ -709,7 +721,7 @@ def render_pinned_order_ticket() -> None:
                 if receipt.get("outcome") == "PASS":
                     st.success(
                         f"**Processed `{receipt['plan_id']}`** — `{receipt['summary']}` · "
-                        f"**{receipt['status']}** ({receipt['timestamp']}). "
+                        f"**{receipt['status']}** ({receipt['timestamp']}) · Placed from **Deterministic Commit Layer**. "
                         "Full confirmation & Verdict Card are posted in the **Advisory desk** chat."
                     )
                 else:

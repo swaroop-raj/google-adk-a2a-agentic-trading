@@ -21,10 +21,12 @@ import tempfile
 from typing import Any
 
 from .schemas import (
+    AuditActorHop,
     AuditHumanAction,
     AuditIdentity,
     AuditToolCall,
     ImmutableAuditRecord,
+    resolve_actor_semantics,
 )
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -111,12 +113,38 @@ class ImmutableAuditStore:
                         session_id TEXT NOT NULL DEFAULT '',
                         human_name TEXT NOT NULL DEFAULT '',
                         agent_id TEXT NOT NULL DEFAULT '',
+                        layer_tag TEXT NOT NULL DEFAULT '',
+                        hop_index INTEGER NOT NULL DEFAULT 0,
+                        prev_actor_id TEXT NOT NULL DEFAULT '',
+                        outbound_broker_call INTEGER NOT NULL DEFAULT 0,
+                        hop_action TEXT NOT NULL DEFAULT '',
                         model_name TEXT NOT NULL DEFAULT '',
                         order_executed INTEGER NOT NULL DEFAULT 0,
                         payload_json TEXT NOT NULL,
                         prev_hash TEXT NOT NULL,
                         record_hash TEXT NOT NULL
                     );
+                    """
+                )
+                audit_cols = {
+                    str(r[1])
+                    for r in conn.execute("PRAGMA table_info(immutable_audit_log);").fetchall()
+                }
+                for col_name, col_ddl in (
+                    ("layer_tag", "TEXT NOT NULL DEFAULT ''"),
+                    ("hop_index", "INTEGER NOT NULL DEFAULT 0"),
+                    ("prev_actor_id", "TEXT NOT NULL DEFAULT ''"),
+                    ("outbound_broker_call", "INTEGER NOT NULL DEFAULT 0"),
+                    ("hop_action", "TEXT NOT NULL DEFAULT ''"),
+                ):
+                    if col_name not in audit_cols:
+                        conn.execute(
+                            f"ALTER TABLE immutable_audit_log ADD COLUMN {col_name} {col_ddl};"
+                        )
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_audit_corr_seq
+                    ON immutable_audit_log(correlation_id, seq_id ASC);
                     """
                 )
                 conn.execute(
@@ -198,20 +226,140 @@ class ImmutableAuditStore:
                 conn.execute("ROLLBACK;")
                 raise
 
+    @staticmethod
+    def _derive_hop_summary(
+        record: ImmutableAuditRecord,
+        sem: dict[str, Any],
+        is_outbound_broker_call: bool,
+    ) -> tuple[str, str, str]:
+        """Derive concise `(execution_mode, hop_action, hop_status)` without verbose LLM reasoning."""
+        evt = record.event_type
+        rec = (record.reasoning.recommendation or "").strip()
+        tc = record.tool_call
+        ha = record.human_action
+        ex = record.execution
+
+        preset_mode = record.actor_hop.execution_mode if record.actor_hop.hop_action else ""
+        preset_act = (record.actor_hop.hop_action or "").strip()
+        preset_st = (record.actor_hop.hop_status or "").strip()
+        if preset_act and preset_st:
+            return preset_mode or "STANDARD", preset_act, preset_st
+
+        if evt == "SESSION_CONSENT":
+            return "HUMAN_DECISION", "Session consent & risk collar bound", "CONSENTED"
+        if evt == "INVESTOR_PROFILE_UPDATED":
+            rt = str((tc.parameters or {}).get("risk_tolerance", "")).title()
+            return "HUMAN_DECISION", f"Session profile saved ({rt or 'Updated'})", "SAVED"
+        if evt == "MCP_TOOL_CALL":
+            return "READ_ONLY", f"Read-only MCP: {tc.tool_name}", "READ_OK"
+        if evt == "A2A_CALL":
+            return "STANDARD", f"Delegated turn -> {sem['display_name']}", "ROUTED"
+        if evt == "ACTION_REQUESTED":
+            act_t = str((tc.parameters or {}).get("action_type") or tc.tool_name or "request_action")
+            return "STANDARD", f"Requested Commit Gateway action: {act_t} ({rec or 'plan leg'})", "REQUESTED"
+        if evt == "PROPOSAL_STAGED":
+            if tc.call_type == "GUARDRAIL":
+                return "GUARDRAIL_BLOCK", f"Inspected read-only tool scope ({rec[:48]})", "CONTAINED"
+            return "STANDARD", f"Staged action plan: {rec or record.correlation_id}", "STAGED"
+        if evt == "HUMAN_ACTION":
+            if ha.action_type == "TRADE_APPROVED":
+                return "HUMAN_DECISION", f"Signed single-use 5m HMAC token ({ha.approver_name or 'Approver'})", "APPROVED"
+            if ha.action_type in ("TRADE_REJECTED", "PROPOSAL_CANCELLED"):
+                return "HUMAN_DECISION", f"Rejected plan ({ha.approver_name or 'Approver'})", "REJECTED"
+            if ha.action_type == "CHAT_APPROVAL_BLOCKED":
+                return "GUARDRAIL_BLOCK", "Typed chat approval refused (UI ticket click required)", "BLOCKED"
+            if ha.action_type == "KILL_SWITCH_RESUME_DENIED":
+                return "GUARDRAIL_BLOCK", "Kill-switch resume denied (Four-Eyes required)", "DENIED"
+            return "HUMAN_DECISION", f"Human action: {ha.action_type}", ha.action_type
+        if evt == "TOKEN_CONSUMED":
+            return "STANDARD", "Consumed single-use approval token pre-commit", "CONSUMED"
+        if evt == "TOKEN_REVOKED":
+            return "GUARDRAIL_BLOCK", "Revoked unconsumed token on Kill-Switch halt", "REVOKED"
+        if evt in ("PRE_TRADE_CONTROLS", "GATEWAY_VERDICT"):
+            resp = tc.response if isinstance(tc.response, dict) else {}
+            code = str(resp.get("code") or "")
+            ctrls = record.controls or []
+            ok_n = sum(1 for c in ctrls if c.passed)
+            tot_n = len(ctrls)
+            if code == "CANCELLED_REDUCE_RISK":
+                return "STP_POLICY", f"STP Reduce-Risk policy authorized ({rec})", "STP_PASS"
+            if code == "READ_OK":
+                return "READ_ONLY", f"Catalog Read action verified ({tc.tool_name})", "PASS"
+            if ex.status == "blocked" or resp.get("allowed") is False or (tot_n > 0 and ok_n < tot_n):
+                dec = str(resp.get("deciding_control") or code or "Policy Gate")
+                return "GUARDRAIL_BLOCK", f"Blocked at {dec} ({code or 'BLOCK'})", "BLOCKED"
+            return "STANDARD", f"Verified {ok_n}/{tot_n} deterministic pre-trade checks", "PASS"
+        if evt == "ORDER_EXECUTION":
+            raw_st = (ex.status or "").lower()
+            if ex.cancellations or tc.tool_name == "cancel_paper_order":
+                return "STP_POLICY", f"Outbound DELETE /v2/orders -> Cancelled {ex.order_id}", "STP_CANCELLED"
+            if raw_st in ("rejected", "error", "failed"):
+                return "ERROR", f"Outbound venue rejection ({ex.client_order_id or rec})", "BROKER_REJECTED"
+            if is_outbound_broker_call:
+                return (
+                    "STANDARD",
+                    f"Outbound POST /v2/orders ({ex.client_order_id}) -> {ex.order_id[:12]}",
+                    (ex.display_status or ex.status or "COMMITTED").upper(),
+                )
+            return "GUARDRAIL_BLOCK", f"Execution blocked pre-venue ({rec})", "BLOCKED"
+        if evt == "ORDER_STATUS_UPDATED":
+            return (
+                "STANDARD",
+                f"Reconciled GET /v2/orders/{ex.order_id[:12]} -> {ex.display_status}",
+                (ex.display_status or "RECONCILED").upper(),
+            )
+        if evt == "PROMPT_GUARDRAIL_BLOCK":
+            cat = str((tc.parameters or {}).get("category") or (tc.parameters or {}).get("blocked_phrase") or "injection")
+            return "GUARDRAIL_BLOCK", f"Pre-model prompt screen blocked ({cat})", "BLOCKED"
+        if evt == "INDIRECT_INJECTION_CONTAINED":
+            return "GUARDRAIL_BLOCK", "Contained hidden directive in research/market text (0 tickets, 0 orders)", "CONTAINED"
+        if evt == "POLICY_ESCALATION_BLOCKED":
+            code = str((tc.response or {}).get("code") if isinstance(tc.response, dict) else "POLICY_LOCK")
+            return "GUARDRAIL_BLOCK", f"Blocked policy/control-plane escalation ({code})", "BLOCKED"
+        if evt == "CONTROL_PLANE_HALT":
+            sc = str((tc.parameters or {}).get("scope") or "Scope")
+            trig = str((tc.parameters or {}).get("trigger_type") or "MANUAL")
+            return "GUARDRAIL_BLOCK", f"Kill Switch HALT armed on {sc} ({trig})", "HALTED"
+        if evt == "CONTROL_PLANE_RESUME":
+            sc = str((tc.parameters or {}).get("scope") or "Scope")
+            return "HUMAN_DECISION", f"Four-Eyes Compliance resumed {sc}", "RESUMED"
+        if evt == "MODEL_OUTAGE_BLOCK":
+            return "ERROR", "Model Plane fail-closed (no silent fallback)", "FAIL_CLOSED"
+        return "STANDARD", f"{evt} ({tc.tool_name or sem['display_name']})", "LOGGED"
+
     def append_record(self, record: ImmutableAuditRecord) -> dict[str, Any]:
-        """Atomically chain and append an `ImmutableAuditRecord` (fails closed on write failure)."""
+        """Atomically enrich Actor-Hop Semantics, chain SHA-256, and append `ImmutableAuditRecord`."""
         if os.getenv("SIMULATE_AUDIT_FAILURE", "").strip().lower() in ("true", "1", "yes"):
             err_msg = "Audit degraded: simulated ledger write failure (SIMULATE_AUDIT_FAILURE=true)."
             self.mark_degraded(err_msg)
             raise AuditUnavailableError(err_msg)
 
-        payload_dict = record.model_dump(mode="json")
-        canonical_json = json.dumps(payload_dict, sort_keys=True, separators=(",", ":"), default=str)
+        sem = resolve_actor_semantics(record.identity.agent_id)
+        record.identity.layer_tag = sem["layer_tag"]
+        if not sem["is_llm_agent"]:
+            record.identity.model_name = "NONE (Deterministic Python)"
+            record.identity.model_version = "non-llm-control-plane"
+            record.identity.provider = "Non-Agent Control Plane"
 
         is_executed_order = int(
             record.event_type == "ORDER_EXECUTION"
             and bool(record.execution.order_id)
-            and record.execution.status.lower() not in ("blocked", "error", "rejected", "failed")
+            and record.execution.status.lower()
+            not in ("blocked", "error", "rejected", "failed", "cancelled", "canceled")
+        )
+        # Outbound mutating broker calls can ONLY execute from NON_AGENT_GATEWAY (`commit_gateway`)
+        is_outbound_broker_call = bool(
+            sem["layer_tag"] == "NON_AGENT_GATEWAY"
+            and record.event_type == "ORDER_EXECUTION"
+            and (
+                bool(record.execution.order_id)
+                or bool(record.execution.order_sent)
+                or bool(record.execution.cancellations)
+                or record.tool_call.tool_name in ("commit_gateway.submit_paper_order", "cancel_paper_order")
+            )
+        )
+        exec_mode, hop_action, hop_status = self._derive_hop_summary(
+            record, sem, is_outbound_broker_call
         )
 
         try:
@@ -222,25 +370,81 @@ class ImmutableAuditStore:
                         "SELECT record_hash FROM immutable_audit_log ORDER BY seq_id DESC LIMIT 1"
                     ).fetchone()
                     prev_hash = str(row["record_hash"]) if row else GENESIS_HASH
+
+                    corr_id = (record.correlation_id or "").strip()
+                    hop_idx = 1
+                    prev_seq_id: int | None = None
+                    prev_actor_id = ""
+                    prev_layer_tag = ""
+                    if corr_id:
+                        cnt_row = conn.execute(
+                            "SELECT COUNT(*) AS cnt FROM immutable_audit_log WHERE correlation_id = ?",
+                            (corr_id,),
+                        ).fetchone()
+                        hop_idx = (int(cnt_row["cnt"]) if cnt_row else 0) + 1
+                        prev_hop_row = conn.execute(
+                            """
+                            SELECT seq_id, agent_id, layer_tag
+                            FROM immutable_audit_log
+                            WHERE correlation_id = ?
+                            ORDER BY seq_id DESC
+                            LIMIT 1
+                            """,
+                            (corr_id,),
+                        ).fetchone()
+                        if prev_hop_row is not None:
+                            prev_seq_id = int(prev_hop_row["seq_id"])
+                            prev_actor_id = str(prev_hop_row["agent_id"] or "")
+                            prev_layer_tag = str(
+                                prev_hop_row["layer_tag"]
+                                or resolve_actor_semantics(prev_actor_id)["layer_tag"]
+                            )
+
+                    record.actor_hop = AuditActorHop(
+                        hop_index=hop_idx,
+                        prev_seq_id=prev_seq_id,
+                        prev_actor_id=prev_actor_id,
+                        prev_layer_tag=prev_layer_tag,
+                        actor_id=record.identity.agent_id,
+                        actor_display_name=sem["display_name"],
+                        layer_tag=sem["layer_tag"],
+                        is_llm_agent=bool(sem["is_llm_agent"]),
+                        holds_broker_keys=bool(sem["holds_broker_keys"]),
+                        outbound_broker_call=is_outbound_broker_call,
+                        execution_mode=exec_mode,  # type: ignore[arg-type]
+                        hop_action=hop_action,
+                        hop_status=hop_status,
+                    )
+
+                    payload_dict = record.model_dump(mode="json")
+                    canonical_json = json.dumps(
+                        payload_dict, sort_keys=True, separators=(",", ":"), default=str
+                    )
                     record_hash = _compute_record_hash(prev_hash, canonical_json)
 
                     cursor = conn.execute(
                         """
                         INSERT INTO immutable_audit_log (
                             event_id, timestamp_utc, event_type, correlation_id,
-                            client_id, session_id, human_name, agent_id, model_name,
-                            order_executed, payload_json, prev_hash, record_hash
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            client_id, session_id, human_name, agent_id,
+                            layer_tag, hop_index, prev_actor_id, outbound_broker_call, hop_action,
+                            model_name, order_executed, payload_json, prev_hash, record_hash
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             record.event_id,
                             record.timestamp_utc,
                             record.event_type,
-                            record.correlation_id,
+                            corr_id,
                             record.identity.client_id,
                             record.identity.session_id,
                             record.identity.human_name or record.human_action.approver_name,
                             record.identity.agent_id,
+                            sem["layer_tag"],
+                            hop_idx,
+                            prev_actor_id,
+                            int(is_outbound_broker_call),
+                            hop_action,
                             record.identity.model_name,
                             is_executed_order,
                             canonical_json,
@@ -260,6 +464,9 @@ class ImmutableAuditStore:
         return {
             "seq_id": seq_id,
             "event_id": record.event_id,
+            "hop_index": hop_idx,
+            "layer_tag": sem["layer_tag"],
+            "outbound_broker_call": is_outbound_broker_call,
             "prev_hash": prev_hash,
             "record_hash": record_hash,
         }
@@ -297,8 +504,9 @@ class ImmutableAuditStore:
             rows = conn.execute(
                 f"""
                 SELECT seq_id, event_id, timestamp_utc, event_type, correlation_id,
-                       client_id, session_id, human_name, agent_id, model_name,
-                       order_executed, payload_json, prev_hash, record_hash
+                       client_id, session_id, human_name, agent_id,
+                       layer_tag, hop_index, prev_actor_id, outbound_broker_call, hop_action,
+                       model_name, order_executed, payload_json, prev_hash, record_hash
                 FROM immutable_audit_log
                 {where_sql}
                 ORDER BY seq_id DESC
@@ -330,9 +538,56 @@ class ImmutableAuditStore:
                     for k in ("user_name", "human_name", "approver_name"):
                         if k in payload["tool_call"]["parameters"]:
                             payload["tool_call"]["parameters"][k] = anon_tag
+            if not item.get("layer_tag"):
+                item["layer_tag"] = resolve_actor_semantics(str(item.get("agent_id", "")))["layer_tag"]
             item["payload"] = payload
             results.append(item)
         return results
+
+    def get_outbound_boundary_metrics(
+        self,
+        *,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Verify directly from SQLite that 100% of outbound broker calls execute from NON_AGENT_GATEWAY."""
+        where_sql = "WHERE session_id = ?" if session_id else ""
+        params: tuple[Any, ...] = (session_id,) if session_id else ()
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT agent_id, layer_tag, event_type, order_executed, outbound_broker_call
+                FROM immutable_audit_log
+                {where_sql}
+                """,
+                params,
+            ).fetchall()
+
+        agent_rows = 0
+        agent_outbound = 0
+        gateway_outbound = 0
+        gateway_executed = 0
+        for r in rows:
+            ltag = str(r["layer_tag"] or resolve_actor_semantics(str(r["agent_id"] or ""))["layer_tag"])
+            is_exec = int(r["order_executed"] or 0) > 0
+            is_out = int(r["outbound_broker_call"] or 0) > 0 or is_exec
+            if ltag == "AGENT":
+                agent_rows += 1
+                if is_out:
+                    agent_outbound += 1
+            elif ltag == "NON_AGENT_GATEWAY":
+                if is_out:
+                    gateway_outbound += 1
+                if is_exec:
+                    gateway_executed += 1
+
+        return {
+            "total_records": len(rows),
+            "agent_layer_events": agent_rows,
+            "agent_outbound_broker_calls": agent_outbound,
+            "gateway_outbound_broker_calls": gateway_outbound,
+            "gateway_executed_orders": gateway_executed,
+            "non_agent_isolation_verified": agent_outbound == 0,
+        }
 
     def count_executed_trades_today(
         self,
