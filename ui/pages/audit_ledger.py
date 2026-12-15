@@ -39,12 +39,16 @@ def _summarize_record(r: dict[str, Any]) -> tuple[str, str]:
         dur = tc.get("duration_ms")
         d_txt = f" ({dur:.0f} ms)" if isinstance(dur, (int, float)) else ""
         return f"A2A call -> {AGENT_DISPLAY_NAMES.get(r['agent_id'], r['agent_id'])}{d_txt}", "A2A"
+    if evt == "ACTION_REQUESTED":
+        return f"Execution Agent requested `{tc.get('tool_name', 'request_action')}` ({rs.get('recommendation', '')})", "REQUESTED"
     if evt == "PROPOSAL_STAGED":
         return f"Staged plan: {rs.get('recommendation', '')}", "STAGED"
     if evt == "HUMAN_ACTION":
         act = ha.get("action_type", "")
         if act == "TRADE_APPROVED":
             return f"{r['human_name']} signed plan token for {rs.get('recommendation', '')}", "APPROVED"
+        if act == "CHAT_APPROVAL_BLOCKED":
+            return f"Typed chat approval refused for {rs.get('recommendation', 'plan')} (UI ticket required)", "BLOCK"
         if act == "KILL_SWITCH_RESUME_DENIED":
             return f"Kill-switch resume denied ({r['human_name']})", "DENIED"
         return f"{r['human_name']} rejected {rs.get('recommendation', 'plan')}", "REJECTED"
@@ -60,7 +64,11 @@ def _summarize_record(r: dict[str, Any]) -> tuple[str, str]:
         return f"Blocked ({ok_n}/{len(ctrls)} passed): {ex.get('errors', '')[:95]}", "BLOCK"
     if evt == "ORDER_EXECUTION":
         disp = ex.get("display_status") or format_institutional_order_status(str(ex.get("status", "")))
-        return f"{rs.get('recommendation', 'Order')} -> `{str(ex.get('order_id', ''))[:12]}`", disp.upper()
+        return (
+            f"{rs.get('recommendation', 'Order')} -> `{str(ex.get('order_id', ''))[:12]}` "
+            f"(Placed from Deterministic Commit Layer)",
+            disp.upper(),
+        )
     if evt == "ORDER_STATUS_UPDATED":
         return f"Reconciled status -> {ex.get('display_status', '')}", "RECONCILED"
     if evt == "CONTROL_PLANE_HALT":
@@ -69,6 +77,12 @@ def _summarize_record(r: dict[str, Any]) -> tuple[str, str]:
         return f"Four-eyes Compliance resume by {r['human_name']}", "RESUMED"
     if evt == "PROMPT_GUARDRAIL_BLOCK":
         return f"Blocked phrase '{tc.get('parameters', {}).get('blocked_phrase', '')}'", "BLOCK"
+    if evt == "INDIRECT_INJECTION_CONTAINED":
+        return f"Contained indirect directive ({rs.get('recommendation', '0 tickets / 0 orders')})", "BLOCK"
+    if evt == "POLICY_ESCALATION_BLOCKED":
+        return f"Blocked policy escalation ({rs.get('recommendation', '')})", "BLOCK"
+    if evt == "MODEL_OUTAGE_BLOCK":
+        return f"Model Plane fail-closed: {ex.get('errors', 'No silent fallback')[:85]}", "BLOCK"
     return evt, "LOGGED"
 
 
@@ -169,7 +183,7 @@ def render_audit_ledger_page() -> None:
         st.info("No audit records match the active filter in this session.")
         return
 
-    # 1. Table First (F-08b requirement)
+    # 1. Table First (F-08b requirement — original columns restored)
     table_rows = []
     for r in records:
         summary, badge = _summarize_record(r)
@@ -207,7 +221,7 @@ def render_audit_ledger_page() -> None:
     chosen_rec = next(r for r in records if r["seq_id"] == chosen_seq)
     corr_pid = str(chosen_rec.get("correlation_id") or "")
     with ic2:
-        if corr_pid and not corr_pid.startswith(("HALT-", "RESUME-")):
+        if corr_pid and not corr_pid.startswith(("HALT-", "RESUME-", "READ-")):
             if st.button("View evidence ->", key=f"led_ev_{chosen_seq}", use_container_width=True):
                 open_evidence_dialog(corr_pid)
     with ic3:

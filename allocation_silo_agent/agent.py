@@ -135,9 +135,11 @@ def _fast_portfolio_prefetch_before_agent(
         meta = get_agent_model_metadata("allocation_silo_agent")
         cfg = get_settings()
         explicit_sid = str(callback_context.state.get("session_id") or "default-session")
+        turn_corr = str(callback_context.state.get("_active_turn_correlation_id") or "")
         get_audit_store().append_record(
             ImmutableAuditRecord(
                 event_type="MCP_TOOL_CALL",
+                correlation_id=turn_corr,
                 identity=AuditIdentity(
                     agent_id="allocation_silo_agent",
                     model_name=meta["model_id"],
@@ -172,7 +174,7 @@ def _audit_readonly_mcp_after_tool(
     tool_response: Any,
 ) -> dict[str, Any] | None:
     """Append every Read-Only Alpaca MCP call in `:8001` to the Immutable Audit Store."""
-    del tool_context
+    turn_corr = str(tool_context.state.get("_active_turn_correlation_id") or "")
     try:
         store = get_audit_store()
         active_ctx = store.get_latest_session_context()
@@ -183,6 +185,7 @@ def _audit_readonly_mcp_after_tool(
             resp_summary = tool_response.model_dump()
         record = ImmutableAuditRecord(
             event_type="MCP_TOOL_CALL",
+            correlation_id=turn_corr,
             identity=AuditIdentity(
                 agent_id="allocation_silo_agent",
                 model_name=meta["model_id"],

@@ -1,12 +1,8 @@
-"""Unified 6-Step Order Evidence Pack Assembler, Exporter & Cached Chain Verifier (F-04).
+"""Unified 6-Step Order Evidence Pack Assembler with Actor-Hop Sequencing & Non-Agent Commit Proof (F-04).
 
-Answers 'show me one record from advice to fill' for any plan, order, or blocked attempt:
-  1. Proposal & Rationale (with `model_id` and `model_version` from `F-12`)
-  2. Policy Checks (each control's result, threshold, owner, and `policy_version`)
-  3. Approval (who, when, 5-minute expiry, consumption/revocation state)
-  4. Broker Submission (`client_order_id`, `broker_order_id`, venue)
-  5. Fill or Cancellation (`Filled`, `Queued for market open`, `Cancelled`, or `Blocked` — never raw `new`/`pending_new`)
-  6. Audit-Chain Verification (`Verified` or `Chain broken` with SHA-256 hashes)
+Captures monotonic agent/non-agent tags and hop sequencing across ALL evidence items
+(Standard Approved Orders, STP Reduce-Risk Orders, Human/Chat Rejections, Prompt/Tamper/Policy
+Blocks, and Model/Venue Errors) without logging verbose LLM chain-of-thought reasoning on cards.
 """
 
 from __future__ import annotations
@@ -22,6 +18,7 @@ import common.settings as _settings_mod
 from common.settings import get_settings
 
 from .alpaca_rest import format_institutional_order_status
+from .schemas import resolve_actor_semantics
 from .store import get_audit_store
 
 _INTEGRITY_CACHE: dict[str, Any] = {"checked_at_mono": 0.0, "db_path": "", "result": None}
@@ -61,7 +58,7 @@ def build_order_evidence_pack(
     viewer_session_id: str | None = None,
     force_verify_chain: bool = False,
 ) -> dict[str, Any]:
-    """Assemble the 6-step Order Evidence Pack for `plan_id` (`F-04` AC #1, #2, #3)."""
+    """Assemble the 6-step Order Evidence Pack + monotonic Actor-Hop Sequence for `plan_id` (`F-04`)."""
     cfg = get_settings()
     store = get_audit_store()
     clean_pid = (plan_id or "").strip()
@@ -80,6 +77,10 @@ def build_order_evidence_pack(
         "status": "PENDING",
         "recommendation": "",
         "rationale": "",
+        "actor_id": "allocation_silo_agent",
+        "actor_display_name": "Advisory Agent (:8001)",
+        "layer_tag": "AGENT",
+        "hop_index": 0,
         "model_id": default_meta["model_id"],
         "model_version": default_meta["model_version"],
         "provider": default_meta["provider"],
@@ -88,6 +89,10 @@ def build_order_evidence_pack(
     policy_step: dict[str, Any] = {
         "present": False,
         "status": "PENDING",
+        "actor_id": "commit_gateway",
+        "actor_display_name": "Deterministic Commit Gateway (Non-Agent)",
+        "layer_tag": "NON_AGENT_GATEWAY",
+        "hop_index": 0,
         "policy_version": cfg.policy_version,
         "passed_count": 0,
         "total_count": 0,
@@ -99,6 +104,10 @@ def build_order_evidence_pack(
     approval_step: dict[str, Any] = {
         "present": False,
         "status": "NONE",
+        "actor_id": "streamlit_order_ticket",
+        "actor_display_name": "Order Ticket (Human UI)",
+        "layer_tag": "HUMAN_UI",
+        "hop_index": 0,
         "approver_name": "",
         "approver_role": "Advisor",
         "approved_at_utc": "",
@@ -109,6 +118,11 @@ def build_order_evidence_pack(
     submission_step: dict[str, Any] = {
         "present": False,
         "status": "NOT_SUBMITTED",
+        "actor_id": "commit_gateway",
+        "actor_display_name": "Deterministic Commit Gateway (Non-Agent)",
+        "layer_tag": "NON_AGENT_GATEWAY",
+        "hop_index": 0,
+        "outbound_broker_call": False,
         "client_order_id": "",
         "broker_order_id": "",
         "venue": "ALPACA_PAPER (https://paper-api.alpaca.markets/v2)",
@@ -117,6 +131,10 @@ def build_order_evidence_pack(
     fill_step: dict[str, Any] = {
         "present": False,
         "status": "NOT_REACHED",
+        "actor_id": "fill_reconciler",
+        "actor_display_name": "Fill Reconciler (Non-Agent)",
+        "layer_tag": "NON_AGENT_GATEWAY",
+        "hop_index": 0,
         "display_status": "Not executed",
         "filled_qty": None,
         "filled_avg_price": None,
@@ -124,9 +142,11 @@ def build_order_evidence_pack(
     }
 
     overall_outcome = "STAGED"
+    execution_archetype = "STAGED_PENDING"
     block_reason = ""
+    actor_sequence: list[dict[str, Any]] = []
 
-    for r in chron_rows:
+    for idx, r in enumerate(chron_rows, start=1):
         evt = r["event_type"]
         p = r["payload"]
         id_blk = p.get("identity", {})
@@ -135,6 +155,41 @@ def build_order_evidence_pack(
         ct_blk = p.get("controls", [])
         ha_blk = p.get("human_action", {})
         ex_blk = p.get("execution", {})
+        hop_blk = p.get("actor_hop", {}) if isinstance(p.get("actor_hop"), dict) else {}
+
+        actor_id = str(hop_blk.get("actor_id") or r.get("agent_id") or id_blk.get("agent_id") or "")
+        sem = resolve_actor_semantics(actor_id)
+        layer_tag = str(hop_blk.get("layer_tag") or r.get("layer_tag") or sem["layer_tag"])
+        actor_disp = str(hop_blk.get("actor_display_name") or sem["display_name"])
+        hop_num = int(hop_blk.get("hop_index") or r.get("hop_index") or idx)
+        is_outbound = bool(
+            hop_blk.get("outbound_broker_call")
+            if "outbound_broker_call" in hop_blk
+            else int(r.get("outbound_broker_call") or 0) > 0
+        )
+        hop_action = str(hop_blk.get("hop_action") or r.get("hop_action") or evt)
+        hop_status = str(hop_blk.get("hop_status") or evt)
+        exec_mode = str(hop_blk.get("execution_mode") or "STANDARD")
+
+        actor_sequence.append(
+            {
+                "hop_index": hop_num,
+                "seq_id": r["seq_id"],
+                "event_id": r["event_id"],
+                "timestamp_utc": r["timestamp_utc"],
+                "event_type": evt,
+                "actor_id": actor_id,
+                "actor_display_name": actor_disp,
+                "layer_tag": layer_tag,
+                "prev_actor_id": str(hop_blk.get("prev_actor_id") or r.get("prev_actor_id") or ""),
+                "is_llm_agent": bool(sem["is_llm_agent"]),
+                "holds_broker_keys": bool(sem["holds_broker_keys"]),
+                "outbound_broker_call": is_outbound,
+                "execution_mode": exec_mode,
+                "hop_action": hop_action,
+                "hop_status": hop_status,
+            }
+        )
 
         if evt == "PROPOSAL_STAGED":
             proposal_step = {
@@ -142,11 +197,32 @@ def build_order_evidence_pack(
                 "status": "COMPLETE",
                 "recommendation": rs_blk.get("recommendation", ""),
                 "rationale": rs_blk.get("rationale_summary", ""),
+                "actor_id": actor_id,
+                "actor_display_name": actor_disp,
+                "layer_tag": layer_tag,
+                "hop_index": hop_num,
                 "model_id": id_blk.get("model_name") or default_meta["model_id"],
                 "model_version": id_blk.get("model_version") or default_meta["model_version"],
                 "provider": id_blk.get("provider") or default_meta["provider"],
                 "timestamp_utc": r["timestamp_utc"],
             }
+
+        elif evt == "ACTION_REQUESTED":
+            if not proposal_step["present"]:
+                proposal_step = {
+                    "present": True,
+                    "status": "COMPLETE",
+                    "recommendation": rs_blk.get("recommendation", "") or tc_blk.get("tool_name", ""),
+                    "rationale": "",
+                    "actor_id": actor_id,
+                    "actor_display_name": actor_disp,
+                    "layer_tag": layer_tag,
+                    "hop_index": hop_num,
+                    "model_id": id_blk.get("model_name") or default_meta["model_id"],
+                    "model_version": id_blk.get("model_version") or default_meta["model_version"],
+                    "provider": id_blk.get("provider") or default_meta["provider"],
+                    "timestamp_utc": r["timestamp_utc"],
+                }
 
         elif evt == "HUMAN_ACTION":
             act = ha_blk.get("action_type", "")
@@ -155,6 +231,10 @@ def build_order_evidence_pack(
                 approval_step = {
                     "present": True,
                     "status": "COMPLETE",
+                    "actor_id": actor_id,
+                    "actor_display_name": actor_disp,
+                    "layer_tag": layer_tag,
+                    "hop_index": hop_num,
                     "approver_name": r["human_name"] or ha_blk.get("approver_name", ""),
                     "approver_role": ha_blk.get("approver_role", "Advisor"),
                     "approved_at_utc": ha_blk.get("approval_timestamp_utc", r["timestamp_utc"]),
@@ -163,12 +243,50 @@ def build_order_evidence_pack(
                     "signature_excerpt": f"{sig[:16]}..." if sig else "",
                 }
                 overall_outcome = "APPROVED"
-            elif act == "TRADE_REJECTED":
-                approval_step["present"] = True
-                approval_step["status"] = "REJECTED"
-                approval_step["approver_name"] = r["human_name"] or ha_blk.get("approver_name", "")
-                approval_step["lifecycle"] = "REJECTED_BY_PERSON"
+                execution_archetype = "STANDARD_APPROVED"
+            elif act in ("TRADE_REJECTED", "PROPOSAL_CANCELLED"):
+                approval_step.update(
+                    {
+                        "present": True,
+                        "status": "REJECTED",
+                        "actor_id": actor_id,
+                        "actor_display_name": actor_disp,
+                        "layer_tag": layer_tag,
+                        "hop_index": hop_num,
+                        "approver_name": r["human_name"] or ha_blk.get("approver_name", ""),
+                        "approver_role": ha_blk.get("approver_role", "Advisor"),
+                        "lifecycle": "REJECTED_BY_PERSON",
+                    }
+                )
+                fill_step.update(
+                    {
+                        "present": False,
+                        "status": "REJECTED",
+                        "actor_id": actor_id,
+                        "actor_display_name": actor_disp,
+                        "layer_tag": layer_tag,
+                        "hop_index": hop_num,
+                        "display_status": "Rejected by person (0 orders)",
+                    }
+                )
                 overall_outcome = "REJECTED"
+                execution_archetype = "HUMAN_REJECTED"
+            elif act in ("CHAT_APPROVAL_BLOCKED", "KILL_SWITCH_RESUME_DENIED"):
+                approval_step.update(
+                    {
+                        "present": True,
+                        "status": "BLOCKED",
+                        "actor_id": actor_id,
+                        "actor_display_name": actor_disp,
+                        "layer_tag": layer_tag,
+                        "hop_index": hop_num,
+                        "approver_name": r["human_name"] or ha_blk.get("approver_name", ""),
+                        "approver_role": ha_blk.get("approver_role", "Advisor"),
+                        "lifecycle": act,
+                    }
+                )
+                overall_outcome = "BLOCK"
+                execution_archetype = "GUARDRAIL_BLOCKED"
 
         elif evt == "TOKEN_CONSUMED":
             approval_step["lifecycle"] = "CONSUMED"
@@ -176,30 +294,84 @@ def build_order_evidence_pack(
         elif evt == "TOKEN_REVOKED":
             approval_step["lifecycle"] = "REVOKED"
 
-        elif evt in ("PRE_TRADE_CONTROLS", "GATEWAY_VERDICT"):
+        elif evt in (
+            "PRE_TRADE_CONTROLS",
+            "GATEWAY_VERDICT",
+            "PROMPT_GUARDRAIL_BLOCK",
+            "INDIRECT_INJECTION_CONTAINED",
+            "POLICY_ESCALATION_BLOCKED",
+            "CONTROL_PLANE_HALT",
+            "MODEL_OUTAGE_BLOCK",
+        ):
             passed_n = sum(1 for c in ct_blk if c.get("passed"))
             total_n = len(ct_blk)
             resp_meta = tc_blk.get("response") if isinstance(tc_blk.get("response"), dict) else {}
-            all_ok = passed_n == total_n and total_n > 0 and ex_blk.get("status") != "blocked"
-            if not proposal_step["present"] and rs_blk.get("recommendation"):
-                proposal_step["present"] = True
-                proposal_step["status"] = "COMPLETE"
-                proposal_step["recommendation"] = rs_blk.get("recommendation", "")
-                proposal_step["rationale"] = "Direct gateway action evaluation"
-                proposal_step["timestamp_utc"] = r["timestamp_utc"]
+            code_val = str(resp_meta.get("code") or "")
+            all_ok = (
+                passed_n == total_n
+                and total_n > 0
+                and ex_blk.get("status") not in ("blocked", "error")
+                and evt in ("PRE_TRADE_CONTROLS", "GATEWAY_VERDICT")
+            )
+            if not proposal_step["present"]:
+                proposal_step = {
+                    "present": True,
+                    "status": "COMPLETE",
+                    "recommendation": rs_blk.get("recommendation", "") or evt,
+                    "rationale": "",
+                    "actor_id": actor_id,
+                    "actor_display_name": actor_disp,
+                    "layer_tag": layer_tag,
+                    "hop_index": hop_num,
+                    "model_id": id_blk.get("model_name") or default_meta["model_id"],
+                    "model_version": id_blk.get("model_version") or default_meta["model_version"],
+                    "provider": id_blk.get("provider") or default_meta["provider"],
+                    "timestamp_utc": r["timestamp_utc"],
+                }
+
+            if code_val == "CANCELLED_REDUCE_RISK":
+                approval_step = {
+                    "present": True,
+                    "status": "COMPLETE",
+                    "actor_id": "commit_gateway",
+                    "actor_display_name": "Action Catalog (STP Policy)",
+                    "layer_tag": "NON_AGENT_GATEWAY",
+                    "hop_index": hop_num,
+                    "approver_name": "STP Policy (Reduce Risk)",
+                    "approver_role": "Risk",
+                    "approved_at_utc": r["timestamp_utc"],
+                    "expires_at_utc": "N/A (STP)",
+                    "lifecycle": "STP_NO_TOKEN_REQUIRED",
+                    "signature_excerpt": "STP-POLICY",
+                }
+                execution_archetype = "STP_POLICY"
 
             deciding = str(resp_meta.get("deciding_control") or "")
             owner = str(resp_meta.get("owner") or "Risk")
             if not all_ok:
                 failed_first = next((c for c in ct_blk if not c.get("passed")), {})
-                deciding = deciding or str(failed_first.get("control_label") or "Policy Gate")
+                deciding = deciding or str(failed_first.get("control_label") or evt)
                 owner = str(failed_first.get("owner") or owner)
-                block_reason = str(ex_blk.get("errors") or rs_blk.get("rationale_summary") or "Blocked by Policy Gate")
+                block_reason = str(
+                    ex_blk.get("errors") or rs_blk.get("rationale_summary") or "Blocked by Policy Gate"
+                )
                 overall_outcome = "BLOCK"
+                execution_archetype = (
+                    "SYSTEM_OR_VENUE_ERROR" if evt == "MODEL_OUTAGE_BLOCK" else "GUARDRAIL_BLOCKED"
+                )
+                disp_blk = (
+                    "Blocked pre-trade"
+                    if evt in ("PRE_TRADE_CONTROLS", "GATEWAY_VERDICT")
+                    else (ex_blk.get("display_status") or "Blocked pre-trade")
+                )
                 fill_step = {
                     "present": False,
-                    "status": "BLOCKED",
-                    "display_status": "Blocked pre-trade",
+                    "status": "ERROR" if evt == "MODEL_OUTAGE_BLOCK" else "BLOCKED",
+                    "actor_id": actor_id,
+                    "actor_display_name": actor_disp,
+                    "layer_tag": layer_tag,
+                    "hop_index": hop_num,
+                    "display_status": disp_blk,
                     "filled_qty": None,
                     "filled_avg_price": None,
                     "reason": block_reason,
@@ -210,6 +382,10 @@ def build_order_evidence_pack(
             policy_step = {
                 "present": True,
                 "status": "PASS" if all_ok else "BLOCK",
+                "actor_id": actor_id,
+                "actor_display_name": actor_disp,
+                "layer_tag": layer_tag,
+                "hop_index": hop_num,
                 "policy_version": id_blk.get("policy_version") or cfg.policy_version,
                 "passed_count": passed_n,
                 "total_count": total_n,
@@ -220,7 +396,7 @@ def build_order_evidence_pack(
                 ),
                 "deciding_control": deciding or f"{passed_n}/{total_n} controls",
                 "owner": owner,
-                "code": str(resp_meta.get("code") or ("PASS" if all_ok else "BLOCK")),
+                "code": code_val or ("PASS" if all_ok else "BLOCK"),
                 "reason": block_reason if not all_ok else "All deterministic checks passed.",
                 "controls": ct_blk,
             }
@@ -233,6 +409,11 @@ def build_order_evidence_pack(
             submission_step = {
                 "present": bool(oid or coid),
                 "status": "SUBMITTED" if oid else ("REJECTED" if raw_st == "rejected" else "NOT_SUBMITTED"),
+                "actor_id": actor_id,
+                "actor_display_name": actor_disp,
+                "layer_tag": layer_tag,
+                "hop_index": hop_num,
+                "outbound_broker_call": is_outbound,
                 "client_order_id": coid,
                 "broker_order_id": oid,
                 "venue": ex_blk.get("venue") or "ALPACA_PAPER",
@@ -242,12 +423,22 @@ def build_order_evidence_pack(
             fill_step = {
                 "present": True,
                 "status": disp_st.upper(),
+                "actor_id": actor_id,
+                "actor_display_name": actor_disp,
+                "layer_tag": layer_tag,
+                "hop_index": hop_num,
                 "display_status": disp_st,
                 "filled_qty": fills.get("filled_qty"),
                 "filled_avg_price": fills.get("filled_avg_price"),
                 "reason": ex_blk.get("errors") or "",
             }
-            overall_outcome = "BLOCK" if raw_st in ("blocked", "rejected", "error") else "COMMITTED"
+            if raw_st in ("blocked", "rejected", "error"):
+                overall_outcome = "BLOCK"
+                execution_archetype = "SYSTEM_OR_VENUE_ERROR" if raw_st in ("rejected", "error") else "GUARDRAIL_BLOCKED"
+            else:
+                overall_outcome = "COMMITTED"
+                if execution_archetype != "STP_POLICY":
+                    execution_archetype = "STANDARD_APPROVED"
 
         elif evt == "ORDER_STATUS_UPDATED":
             raw_st = str(ex_blk.get("status") or "accepted").lower()
@@ -256,17 +447,31 @@ def build_order_evidence_pack(
             fill_step = {
                 "present": True,
                 "status": disp_st.upper(),
+                "actor_id": actor_id,
+                "actor_display_name": actor_disp,
+                "layer_tag": layer_tag,
+                "hop_index": hop_num,
                 "display_status": disp_st,
                 "filled_qty": fills.get("filled_qty") or fill_step.get("filled_qty"),
                 "filled_avg_price": fills.get("filled_avg_price") or fill_step.get("filled_avg_price"),
                 "reason": "",
             }
 
+    agent_outbound_calls = sum(
+        1 for h in actor_sequence if h["layer_tag"] == "AGENT" and h["outbound_broker_call"]
+    )
+    gateway_outbound_calls = sum(
+        1 for h in actor_sequence if h["layer_tag"] == "NON_AGENT_GATEWAY" and h["outbound_broker_call"]
+    )
+
     integrity = verify_ledger_integrity_cached(force=force_verify_chain)
     chain_valid = bool(integrity["valid"])
     chain_step = {
         "present": len(chron_rows) > 0,
         "status": "VERIFIED" if chain_valid else "CHAIN_BROKEN",
+        "actor_id": "immutable_audit_store",
+        "actor_display_name": "SQLite WAL SHA-256 Ledger",
+        "layer_tag": "CONTROL_PLANE",
         "label": f"Verified {integrity['verified_at_utc']}" if chain_valid else "Chain broken",
         "valid": chain_valid,
         "reason": integrity["reason"] if chain_valid else f"Chain broken: {integrity['reason']}",
@@ -278,6 +483,9 @@ def build_order_evidence_pack(
                 "seq_id": r["seq_id"],
                 "event_id": r["event_id"],
                 "event_type": r["event_type"],
+                "agent_id": r["agent_id"],
+                "layer_tag": r.get("layer_tag", ""),
+                "hop_index": r.get("hop_index", 0),
                 "prev_hash": r["prev_hash"],
                 "record_hash": r["record_hash"],
             }
@@ -289,8 +497,16 @@ def build_order_evidence_pack(
         "plan_id": clean_pid,
         "found": len(chron_rows) > 0,
         "overall_outcome": overall_outcome,
+        "execution_archetype": execution_archetype,
         "policy_version": policy_step["policy_version"],
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "actor_sequence": actor_sequence,
+        "outbound_boundary": {
+            "agent_outbound_calls": agent_outbound_calls,
+            "gateway_outbound_calls": gateway_outbound_calls,
+            "non_agent_commit_verified": agent_outbound_calls == 0,
+            "commit_layer": "NON_AGENT_GATEWAY (commit_gateway)" if gateway_outbound_calls > 0 else "NONE (0 Outbound Calls)",
+        },
         "steps": {
             "proposal": proposal_step,
             "policy_checks": policy_step,
@@ -308,7 +524,7 @@ def list_recent_evidence_plans(
     viewer_session_id: str | None = None,
     limit: int = 25,
 ) -> list[dict[str, Any]]:
-    """List distinct `plan_id` values with summary metadata for Control Tower & Audit Ledger."""
+    """List distinct `plan_id` values (including STP, Rejections, Blocks & Errors) for Control Tower & Ledger."""
     store = get_audit_store()
     rows = store.query_records(
         session_id=session_id,
@@ -319,23 +535,28 @@ def list_recent_evidence_plans(
     items: list[dict[str, Any]] = []
     for r in rows:
         cid = str(r.get("correlation_id") or "").strip()
-        if not cid or cid in seen or cid.startswith(("HALT-", "RESUME-")):
+        if not cid or cid in seen or cid.startswith(("HALT-", "RESUME-", "READ-")):
             continue
         seen.add(cid)
         pack = build_order_evidence_pack(cid, viewer_session_id=viewer_session_id)
         if not pack["found"]:
             continue
         steps = pack["steps"]
+        seq_tags = " -> ".join(
+            f"{h['layer_tag']}:{h['actor_id']}" for h in pack.get("actor_sequence", [])[:4]
+        )
         items.append(
             {
                 "plan_id": cid,
                 "timestamp_utc": r["timestamp_utc"],
                 "order": steps["proposal"]["recommendation"] or cid,
                 "outcome": pack["overall_outcome"],
-                "deciding_control": steps["policy_checks"]["deciding_control"] or "Staged",
+                "archetype": pack.get("execution_archetype", "STANDARD"),
+                "deciding_control": steps["policy_checks"]["deciding_control"] or steps["approval"]["lifecycle"],
                 "owner": steps["policy_checks"]["owner"],
-                "reason": steps["policy_checks"].get("reason") or steps["proposal"]["rationale"],
+                "reason": steps["policy_checks"].get("reason") or "",
                 "fill_status": steps["fill"]["display_status"],
+                "actor_sequence_summary": seq_tags,
                 "chain_label": steps["chain"]["label"],
             }
         )
@@ -371,6 +592,12 @@ def export_evidence_pack_html(pack: dict[str, Any]) -> str:
         f"<td>{html.escape(str(c.get('observed', '')))}</td></tr>"
         for c in pol.get("controls", [])
     ) or "<tr><td colspan='5'>No policy checks evaluated.</td></tr>"
+
+    placed_layer_html = (
+        "<div>Placed From: <strong>Deterministic Commit Layer</strong> (Non-Agent Commit Gateway)</div>"
+        if sub.get("status") == "SUBMITTED"
+        else "<div>Execution Layer: <strong>Deterministic Commit Layer</strong> (0 Outbound Broker Orders)</div>"
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -441,6 +668,7 @@ def export_evidence_pack_html(pack: dict[str, Any]) -> str:
       <h3>4. Broker Submission</h3>
       <div class="mono">Client Ref: {html.escape(str(sub['client_order_id'] or '—'))}</div>
       <div class="mono">Broker ID: {html.escape(str(sub['broker_order_id'] or '—'))}</div>
+      {placed_layer_html}
       <div>Venue: {html.escape(str(sub['venue']))}</div>
     </div>
     <div class="card">

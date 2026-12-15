@@ -99,7 +99,6 @@ class FillReconciler:
             }
 
         cfg = get_settings()
-        meta = get_agent_model_metadata("trade_silo_agent")
         sym = str(latest_order.get("symbol") or "").upper()
         side = str(latest_order.get("side") or "").upper()
         qty = str(latest_order.get("qty") or "")
@@ -110,9 +109,10 @@ class FillReconciler:
                 correlation_id=plan_id.strip(),
                 identity=AuditIdentity(
                     agent_id="fill_reconciler",
-                    model_name=meta["model_id"],
-                    model_version=meta["model_version"],
-                    provider=meta["provider"],
+                    layer_tag="NON_AGENT_GATEWAY",
+                    model_name="NONE (Deterministic Python)",
+                    model_version="non-llm-control-plane",
+                    provider="Non-Agent Control Plane",
                     policy_version=cfg.policy_version,
                     client_id=client_id,
                     session_id=session_id,

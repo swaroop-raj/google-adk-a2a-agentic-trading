@@ -204,11 +204,7 @@ def resolve_agent_llm(agent_id: str) -> str | BaseLlm:
 
 
 def redact_visitor_pii(prompt_text: str, visitor_name: str = "") -> str:
-    """Ensure self-declared visitor names are stripped before outbound LLM calls (`F-12` / `MP-05`)."""
-    if not prompt_text:
-        return ""
-    cleaned = prompt_text
-    clean_name = (visitor_name or "").strip()
-    if clean_name and len(clean_name) >= 2:
-        cleaned = cleaned.replace(clean_name, "[CLIENT]")
-    return cleaned
+    """Ensure self-declared visitor names and PII are stripped before outbound LLM calls (`F-12` / `MP-05`)."""
+    from .pii_redactor import redact_visitor_pii as _presidio_redact
+
+    return _presidio_redact(prompt_text, visitor_name=visitor_name)

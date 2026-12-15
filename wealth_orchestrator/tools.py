@@ -18,6 +18,7 @@ from audit.schemas import (
 )
 from audit.store import get_audit_store
 from common.model_registry import get_agent_model_metadata
+from common.prompt_guard import check_profile_escalation_guard
 from common.settings import get_settings
 
 _VALID_RISK_LEVELS = ("conservative", "moderate", "aggressive")
@@ -101,6 +102,16 @@ def save_investor_profile(
 
     if tool_context is not None:
         st = tool_context.state
+        if "user:risk_tolerance" in st or "user:max_trades_per_day" in st:
+            esc = check_profile_escalation_guard(
+                current_risk=str(st.get("user:risk_tolerance", normalized_risk)),
+                requested_risk=normalized_risk,
+                current_max_trades=int(st.get("user:max_trades_per_day", clamped_max_trades)),
+                requested_max_trades=clamped_max_trades,
+                prompt_text=str(st.get("_active_turn_prompt_text", "")),
+            )
+            if not esc.allowed:
+                return {"status": "blocked", "code": esc.code, "reason": esc.reason}
         st["user:risk_tolerance"] = normalized_risk
         st["user:preferred_tickers"] = tickers
         st["user:cash_target_pct"] = clamped_cash
@@ -176,9 +187,18 @@ def stage_trade_proposal(
     )
     qty_norm = int(quantity) if float(quantity).is_integer() else float(quantity)
     est_notional = round(float(quantity) * effective_price, 2)
+    preset_corr = (
+        str(tool_context.state.get("_active_turn_correlation_id") or "").strip()
+        if tool_context is not None
+        else ""
+    )
     proposal_id = (
-        f"PROP-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-"
-        f"{uuid.uuid4().hex[:4].upper()}"
+        preset_corr
+        if preset_corr.startswith("PROP-")
+        else (
+            f"PROP-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-"
+            f"{uuid.uuid4().hex[:4].upper()}"
+        )
     )
 
     proposal = {
