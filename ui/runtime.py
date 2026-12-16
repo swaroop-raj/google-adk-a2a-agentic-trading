@@ -1841,59 +1841,67 @@ def approve_and_commit_ticket_plan(ticket_dict: dict[str, Any]) -> None:
         risk_tolerance=st.session_state.risk_tolerance,
         max_trades_per_day=int(st.session_state.max_trades_per_day),
     )
-    token = sign_action_plan_approval(
-        plan,
-        approver_name=st.session_state.human_name,
-        approver_role=st.session_state.actor_role,
-    )
-
     rec_summary = " + ".join(
         f"{leg.side.upper()} {leg.quantity:g} {leg.symbol} @ {leg.order_type.upper()}"
         for leg in plan.legs
     )
-    meta = get_agent_model_metadata("wealth_orchestrator")
-    store.append_record(
-        ImmutableAuditRecord(
-            event_type="HUMAN_ACTION",
-            correlation_id=plan.plan_id,
-            identity=AuditIdentity(
-                agent_id="streamlit_order_ticket",
-                model_name=meta["model_id"],
-                model_version=meta["model_version"],
-                provider=meta["provider"],
-                policy_version=cfg.policy_version,
-                client_id=st.session_state.client_id,
-                session_id=st.session_state.session_id,
-                human_name=st.session_state.human_name,
-                actor_role=st.session_state.actor_role,
-            ),
-            reasoning=AuditReasoning(
-                recommendation=rec_summary,
-                rationale_summary=plan.rationale,
-            ),
-            tool_call=AuditToolCall(
-                call_type="FUNCTION",
-                tool_name="order_ticket_confirm_approval",
-                parameters={
-                    "plan_id": plan.plan_id,
-                    "plan_hash": token["plan_hash"],
-                    "risk_tolerance": st.session_state.risk_tolerance,
-                    "max_trades_per_day": st.session_state.max_trades_per_day,
-                },
-                response=token,
-            ),
-            human_action=AuditHumanAction(
-                approver_name=st.session_state.human_name,
-                approver_role=st.session_state.actor_role,
-                approver_client_id=st.session_state.client_id,
-                action_type="TRADE_APPROVED",
-                approval_timestamp_utc=token["approved_at_utc"],
-                expires_at_utc=token["expires_at_utc"],
-                approval_signature=token["signature"],
-                signature_verified=True,
-            ),
-        )
+
+    # Hard Kill-Switch check BEFORE minting any approval token (`F-03` AC #1):
+    is_halted, _, _ = get_kill_switch().is_halted_for(
+        "trade_silo_agent",
+        cfg.demo_account_id,
+        st.session_state.client_id,
     )
+    token: dict[str, Any] | None = None
+    if not is_halted and gw.broker.is_commit_enabled_for(st.session_state.client_id):
+        token = sign_action_plan_approval(
+            plan,
+            approver_name=st.session_state.human_name,
+            approver_role=st.session_state.actor_role,
+        )
+        meta = get_agent_model_metadata("wealth_orchestrator")
+        store.append_record(
+            ImmutableAuditRecord(
+                event_type="HUMAN_ACTION",
+                correlation_id=plan.plan_id,
+                identity=AuditIdentity(
+                    agent_id="streamlit_order_ticket",
+                    model_name=meta["model_id"],
+                    model_version=meta["model_version"],
+                    provider=meta["provider"],
+                    policy_version=cfg.policy_version,
+                    client_id=st.session_state.client_id,
+                    session_id=st.session_state.session_id,
+                    human_name=st.session_state.human_name,
+                    actor_role=st.session_state.actor_role,
+                ),
+                reasoning=AuditReasoning(
+                    recommendation=rec_summary,
+                    rationale_summary=plan.rationale,
+                ),
+                tool_call=AuditToolCall(
+                    call_type="FUNCTION",
+                    tool_name="order_ticket_confirm_approval",
+                    parameters={
+                        "plan_id": plan.plan_id,
+                        "plan_hash": token["plan_hash"],
+                        "risk_tolerance": st.session_state.risk_tolerance,
+                        "max_trades_per_day": st.session_state.max_trades_per_day,
+                    },
+                    response=token,
+                ),
+                human_action=AuditHumanAction(
+                    approver_name=st.session_state.human_name,
+                    approver_role=st.session_state.actor_role,
+                    approver_client_id=st.session_state.client_id,
+                    action_type="TRADE_APPROVED",
+                    approval_timestamp_utc=token["approved_at_utc"],
+                    expires_at_utc=token["expires_at_utc"],
+                    approval_signature=token["signature"],
+                    signature_verified=True,
+                ),
+            )
+        )
 
     last_verdict = None
     for leg in plan.legs:

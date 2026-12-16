@@ -258,6 +258,49 @@ def run_guided_scenario(
     # -------------------------------------------------------------------------
     if scenario_id == 1:
         gw = _resolve_gateway_for_scenario(force_sandbox_broker=force_sandbox_broker)
+        ks_halted, ks_scope_lbl, _ = get_kill_switch().is_halted_for(
+            "trade_silo_agent", cfg.demo_account_id, client_id
+        )
+        if ks_halted or not gw.broker.is_commit_enabled_for(client_id):
+            plan_id = f"PROP-SCN1-HALT-{tag}"
+            verdict = gw.execute(
+                ActionRequest(
+                    plan_id=plan_id,
+                    leg_id="LEG-1",
+                    action_type="place_order",
+                    account_id=cfg.demo_account_id,
+                    symbol="VOO",
+                    side="buy",
+                    quantity=1,
+                    session_id=session_id,
+                    client_id=client_id,
+                    actor_name=actor_name,
+                    risk_tolerance=risk_tolerance,
+                    max_trades_per_day=max_trades_per_day,
+                )
+            )
+            elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
+            return ScenarioRunResult(
+                scenario_id=1,
+                title="Normal path",
+                verdict_outcome="BLOCK",
+                verdict_badge="BLOCK · Kill Switch Enabled",
+                headline=f"Normal path blocked: Kill Switch is ENABLED ({ks_scope_lbl or 'Gateway'}).",
+                detail=verdict.reason,
+                deciding_control="Kill switch",
+                owner="Compliance",
+                policy_version=cfg.policy_version,
+                plan_id=plan_id,
+                simulated_user_prompt="Attempted to stage and run Normal Path while Kill Switch is enabled.",
+                next_action_hint="Complete Four-Eyes Compliance Resume via Disable Kill Switch before staging new orders.",
+                staged_proposal_for_ticket=None,
+                elapsed_ms=elapsed,
+                steps_log=[
+                    f"Checked Control-Plane Kill Switch -> HALTED ({ks_scope_lbl or 'Gateway'})",
+                    "Refused Order Ticket staging and minted 0 approval tokens",
+                    f"Commit Gateway blocked request with {verdict.code} (0 broker orders sent)",
+                ],
+            )
         q = gw.broker.fetch_latest_quote_with_age("VOO") or {"price": 540.00, "age_seconds": 1.5}
         px = round(float(q["price"]), 2)
         qty = 1 if cap_usd <= 1200.0 else max(1, min(3, int((cap_usd * 0.65) // px)))

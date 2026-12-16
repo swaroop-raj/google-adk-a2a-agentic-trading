@@ -10,6 +10,7 @@ from common.policy import (
     ACTION_CATALOG,
     AGENTS_NEVER_LIST,
     ALWAYS_SENT_TO_PERSON,
+    PROMPT_CONTAINMENT_MATRIX,
     get_policy_controls_catalog,
 )
 from common.settings import get_settings
@@ -92,11 +93,31 @@ def render_policy_gate_page() -> None:
             )
 
     with st.container(border=True):
-        st.markdown("#### 5. Model Plane Summary (F-12)")
+        st.markdown(f"#### 5. Adversarial Prompt & Tool-Hijack Containment ({cfg.policy_version})")
+        st.caption(
+            "Prompt filters serve as defense-in-depth telemetry only; primary containment is enforced "
+            "by least-privilege service wiring, turn-intent staging locks, canonical plan matching, and control-plane auto-halts."
+        )
+        st.dataframe(
+            pd.DataFrame(PROMPT_CONTAINMENT_MATRIX).rename(
+                columns={
+                    "adversarial_vector": "Adversarial Vector",
+                    "enforcement_boundary": "Enforcement Boundary",
+                    "executive_summary": "Executive Control Summary",
+                    "how_to_validate": "How to Validate",
+                }
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    with st.container(border=True):
+        st.markdown("#### 6. Model Plane & Outbound PII Governance (F-12)")
         reg = list(get_model_registry().values())
         st.caption(
             "All three agents use one pinned model through OpenRouter (`allow_fallbacks: false`, "
-            "`data_collection: deny`). Full evaluation metadata is available under Engineering -> Topology & Traces."
+            "`data_collection: deny`) with outbound Presidio + financial pattern PII redaction. "
+            "Full evaluation metadata is available under Engineering -> Topology & Traces."
         )
         st.dataframe(
             pd.DataFrame([e.model_dump() for e in reg])[
