@@ -26,7 +26,7 @@ An institutional reference build (`v1.1`, policy `POL-2026.12-r3`) demonstrating
 
 ---
 
-![Keystone Enterprise Reference Architecture v1.3](docs/assets/enterprise-reference-architecture.svg)
+![Keystone Enterprise Reference Architecture v1.3](docs/assets/enterprise-reference-architecture-v1.3.svg)
 
 *Architecture v1.3 adds the `03 · Prompt Security` column (Pre-Turn Chat Router, Pre-Model Screens, Shared Guard Library), the Guard Telemetry and Actor-Hop Layers panels, and the V1-V5 prompt guard path.*
 
@@ -166,6 +166,7 @@ Covers governance controls, agent isolation, prompt-containment vectors V1-V5, h
 │   ├── TECHNICAL_SPECIFICATIONS.md  # Complete Executive & Principal Architecture Specification Handbook
 │   ├── RELEASE_PROGRESS.md          # Incremental engineering build & verification log
 │   └── assets/
-│       └── enterprise-reference-architecture.svg  # Horizontal Enterprise Reference Architecture (v1.3)
+│       ├── enterprise-reference-architecture-v1.3.svg  # Current Horizontal Enterprise Reference Architecture (v1.3, rendered in README & specs)
+│       └── enterprise-reference-architecture.svg       # Unversioned alias kept for existing external links
 └── tests/                           # 39 Automated pytest + Streamlit AppTest governance, isolation, prompt-security & lint tests
 ```
