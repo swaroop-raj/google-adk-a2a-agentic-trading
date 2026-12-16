@@ -70,7 +70,7 @@ This reference implementation draws an explicit boundary between **human-designe
 
 The diagram below reflects the exact runtime components, silo boundaries, prompt-security layer, wire protocols (Google A2A JSON-RPC 2.0, MCP over `stdio`, Alpaca REST v2, SQLite `WAL`), and cross-cutting governance planes verified in the codebase.
 
-![Keystone Enterprise Reference Architecture v1.3](./assets/enterprise-reference-architecture.svg)
+![Keystone Enterprise Reference Architecture v1.3](./assets/enterprise-reference-architecture-v1.3.svg)
 
 #### Reading the Six Horizontal Zones & Three Cross-Cutting Planes
 
