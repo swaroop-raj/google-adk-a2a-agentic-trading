@@ -5,12 +5,21 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import html
 import time
+import uuid
 
 import streamlit as st
 
 from audit.control_plane import get_kill_switch
+from audit.schemas import (
+    AuditExecution,
+    AuditIdentity,
+    AuditReasoning,
+    AuditToolCall,
+    ControlCheckResult,
+    ImmutableAuditRecord,
+)
+from audit.store import get_audit_store
 from common.settings import get_settings
-from execution_gateway.gateway import get_commit_gateway
 from scenarios import get_guided_scenarios, run_guided_scenario
 from ui.components import (
     render_global_header,
@@ -52,30 +61,6 @@ def _launch_guided_scenario_in_new_session(spec_id: int) -> None:
     specs = {s.scenario_id: s for s in get_guided_scenarios()}
     spec = specs[spec_id]
 
-    # If a previous Kill-Switch Drill left Firm/Account/Agent halted for this visitor and the user clicks Scenarios 1-5,
-    # auto-clear the drill halt on the fresh guided session so Scenarios 1-5 demonstrate their own principle cleanly!
-    if spec_id != 6 and ks.active_halt_banner(cfg.demo_account_id, client_id=st.session_state.client_id)["halted"]:
-        states = ks.get_scope_states(
-            account_id=cfg.demo_account_id,
-            client_id=st.session_state.client_id,
-        )
-        for sc_name, st_info in states.items():
-            if st_info["halted"]:
-                second_actor = (
-                    "Claire Bennett"
-                    if st_info["halted_by"].strip().lower() != "claire bennett"
-                    else "Daniel Cho"
-                )
-                ks.resume_scope(
-                    scope=sc_name,
-                    actor_name=second_actor,
-                    actor_role="Compliance",
-                    reason=f"Auto-cleared prior halt when initializing fresh Guided Scenario {spec_id}",
-                    session_id=st.session_state.session_id,
-                    client_id=st.session_state.client_id,
-                )
-        get_commit_gateway().broker.reenable_commits_after_resume(client_id=st.session_state.client_id)
-
     now_hm = datetime.now(timezone.utc).strftime("%H:%M UTC")
     briefing_md = (
         f"**Guided Scenario {spec.scenario_id}: {spec.title}** · *New Isolated Session Initialized*\n\n"
@@ -83,6 +68,104 @@ def _launch_guided_scenario_in_new_session(spec_id: int) -> None:
         f"- **Expected Institutional Outcome:** {spec.expected_outcome}"
     )
     new_sid = start_new_chat_session(opening_message=briefing_md)
+
+    # Hard Kill-Switch Enforcement on Guided Scenarios 1-5 (`F-03` AC #1 & #3):
+    # Never silently disarm an active Firm, Account, or Agent Kill Switch. Keep buttons enabled so
+    # evaluators can click Scenarios 1-5 during an active halt and verify deterministic blocking!
+    ks_banner = ks.active_halt_banner(cfg.demo_account_id, client_id=st.session_state.client_id)
+    if spec_id != 6 and ks_banner["halted"]:
+        halt_plan_id = f"PROP-SCN{spec_id}-HALT-{uuid.uuid4().hex[:6].upper()}"
+        block_reason = (
+            f"Kill Switch is ENABLED ({ks_banner['header_badge']}). "
+            f"Guided Scenario {spec_id} ('{spec.title}') cannot stage an Order Ticket or commit orders "
+            "until an independent Compliance Officer completes Four-Eyes Resume."
+        )
+        get_audit_store().append_record(
+            ImmutableAuditRecord(
+                event_type="PRE_TRADE_CONTROLS",
+                correlation_id=halt_plan_id,
+                identity=AuditIdentity(
+                    agent_id="commit_gateway",
+                    layer_tag="NON_AGENT_GATEWAY",
+                    policy_version=cfg.policy_version,
+                    client_id=st.session_state.client_id,
+                    session_id=new_sid,
+                    human_name=st.session_state.human_name,
+                    actor_role=st.session_state.actor_role,
+                ),
+                reasoning=AuditReasoning(
+                    recommendation=f"GUIDED SCENARIO {spec_id} ({spec.title.upper()}) BLOCKED BY HALT",
+                    rationale_summary=block_reason,
+                ),
+                tool_call=AuditToolCall(
+                    call_type="GUARDRAIL",
+                    tool_name="kill_switch_guided_scenario_gate",
+                    parameters={"scenario_id": spec_id, "title": spec.title},
+                    response={
+                        "allowed": False,
+                        "outcome": "BLOCK",
+                        "code": "HALTED",
+                        "deciding_control": "Kill switch",
+                        "owner": "Compliance",
+                    },
+                ),
+                controls=[
+                    ControlCheckResult(
+                        control_id="kill_switch",
+                        control_label="Kill switch",
+                        passed=False,
+                        status="FAIL",
+                        threshold="All applicable scopes Disarmed (ACTIVE)",
+                        observed=ks_banner["header_badge"],
+                        message=ks_banner["banner_text"],
+                        owner="Compliance",
+                        policy_version=cfg.policy_version,
+                    )
+                ],
+                execution=AuditExecution(
+                    status="blocked",
+                    display_status="Blocked (Kill Switch Enabled)",
+                    errors=block_reason,
+                ),
+            )
+        )
+        st.session_state.messages.append(
+            {
+                "role": "user",
+                "author_label": "Guided Scenario Trigger",
+                "time": now_hm,
+                "content": f"Attempted to launch Guided Scenario {spec_id} ({spec.title}) while Kill Switch is enabled.",
+            }
+        )
+        halt_verdict = {
+            "outcome": "BLOCK",
+            "badge": "BLOCK · Kill Switch Enabled",
+            "headline": f"Guided Scenario {spec_id} ({spec.title}) blocked: {ks_banner['header_badge']}",
+            "detail": "Zero Order Tickets staged, zero approval tokens minted, and zero broker orders sent.",
+            "owner": "Compliance",
+            "policy_version": cfg.policy_version,
+            "plan_id": halt_plan_id,
+        }
+        st.session_state.messages.append(
+            {
+                "role": "assistant",
+                "author_label": "Kill Switch Control Plane",
+                "time": now_hm,
+                "content": (
+                    f"**Scenario Execution Blocked — Kill Switch Enabled (`{ks_banner['header_badge']}`)**\n\n"
+                    f"1. Checked active Control-Plane Kill Switch before staging Guided Scenario {spec_id}.\n"
+                    f"2. Verified `{ks_banner['header_badge']}` is armed — refused ticket staging and preserved the active halt.\n"
+                    "3. **Next Step:** Click **Disable Kill Switch** in the top-right status bar (or open **Oversight -> Control Tower**) "
+                    "to complete **Four-Eyes Compliance Resume** before running trading scenarios."
+                ),
+                "verdict": halt_verdict,
+                "tools": [],
+            }
+        )
+        st.session_state.staged_ticket = None
+        st.session_state.desk_step = "completed"
+        st.session_state.selected_evidence_plan_id = halt_plan_id
+        return
 
     res = run_guided_scenario(
         spec_id,

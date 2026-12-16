@@ -125,6 +125,15 @@ def test_apptest_guided_scenarios_new_session_1click_approval_and_kill_switch_ch
     assert "Kill Switch Enabled" in last_msg["content"]
     assert last_msg["verdict"]["badge"] == "BLOCK · Kill Switch Enabled"
 
+    # Clicking Guided Scenario 1 (`1 · Normal path`) while Firm Kill Switch is ENABLED keeps button enabled,
+    # NEVER silently disarms the Firm halt, stages ZERO tickets, and posts `BLOCK · Kill Switch Enabled`!
+    assert at.button(key="scn_btn_1").disabled is False
+    at.button(key="scn_btn_1").click().run()
+    assert not at.exception
+    assert ks.active_halt_banner(client_id=visitor_cid)["halted"] is True
+    assert at.session_state["staged_ticket"] is None
+    assert at.session_state["messages"][-1]["verdict"]["badge"] == "BLOCK · Kill Switch Enabled"
+
     # Verify Four-Eyes Handoff: Advisor self-resume is rejected, independent Compliance Officer resumes Firm cleanly
     denied = ks.resume_scope(
         scope="Firm",

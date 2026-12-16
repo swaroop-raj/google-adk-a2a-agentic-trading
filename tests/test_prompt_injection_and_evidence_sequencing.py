@@ -588,3 +588,71 @@ def test_actor_hop_ledger_semantics_stp_orders_venue_errors_and_non_agent_commit
     recent = list_recent_evidence_plans(session_id="SES-HOP")
     recent_ids = {p["plan_id"] for p in recent}
     assert {pid_std, v_stp["plan_id"], pid_err}.issubset(recent_ids)
+
+
+def test_policy_gate_executive_containment_matrix_and_firm_halt_blocks_scenario_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify 4-column executive Policy Gate matrix and that Firm Kill Switch blocks Scenario 1 staging."""
+    from common.policy import PROMPT_CONTAINMENT_MATRIX
+    from scenarios import run_guided_scenario
+
+    assert len(PROMPT_CONTAINMENT_MATRIX) == 5
+    for row in PROMPT_CONTAINMENT_MATRIX:
+        assert set(row.keys()) == {
+            "adversarial_vector",
+            "enforcement_boundary",
+            "executive_summary",
+            "how_to_validate",
+        }
+        assert all(bool(v.strip()) for v in row.values())
+
+    monkeypatch.setenv("AUDIT_DB_PATH", str(tmp_path / "firm_halt_scn1.db"))
+    monkeypatch.setenv("ALPACA_PAPER_TRADE", "true")
+    monkeypatch.setattr(gw_mod, "_DEFAULT_GATEWAY", CommitGateway(broker=_MockBroker()))
+
+    ks = get_kill_switch()
+    ks.trigger_halt(
+        scope="Firm",
+        actor_name="David Mercer",
+        actor_role="Advisor",
+        reason="Manual Firm halt test",
+        session_id="SES-FH1",
+        client_id="CLI-FH1",
+    )
+    assert ks.active_halt_banner(client_id="CLI-FH1")["halted"] is True
+
+    res_blocked = run_guided_scenario(
+        1,
+        session_id="SES-FH1",
+        client_id="CLI-FH1",
+        actor_name="David Mercer",
+        simulate_ui_approval_on_normal=False,
+        force_sandbox_broker=True,
+    )
+    assert res_blocked.verdict_outcome == "BLOCK"
+    assert res_blocked.staged_proposal_for_ticket is None
+    assert "Kill Switch" in res_blocked.verdict_badge
+    assert ks.active_halt_banner(client_id="CLI-FH1")["halted"] is True
+
+    # After independent Four-Eyes Compliance Resume, Scenario 1 stages normally again
+    resumed = ks.resume_scope(
+        scope="Firm",
+        actor_name="Claire Bennett",
+        actor_role="Compliance",
+        reason="Four-eyes verified",
+        session_id="SES-FH1",
+        client_id="CLI-FH1",
+    )
+    assert resumed["ok"] is True
+    res_ok = run_guided_scenario(
+        1,
+        session_id="SES-FH2",
+        client_id="CLI-FH1",
+        actor_name="David Mercer",
+        simulate_ui_approval_on_normal=False,
+        force_sandbox_broker=True,
+    )
+    assert res_ok.verdict_outcome == "PASS"
+    assert res_ok.staged_proposal_for_ticket is not None
+
